@@ -10,6 +10,7 @@ from typing import Tuple
 import pandas as pd
 
 from src.config import Config
+from src.exchange import CoinbaseExchange
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ class PaperExchange:
         self.balance: Dict[str, float] = {"USD": config.paper_starting_equity}
         self.open_orders: Dict[str, Dict] = {}
         self._trade_fills: Dict[str, Dict] = {}
+        self._current_prices: Dict[str, float] = {}
+        # Live Coinbase client used read-only for market data (prices, candles).
+        # No real orders are ever sent through this instance.
+        self._coinbase = CoinbaseExchange(config)
 
     def get_balance(self, currency: str) -> float:
         """Return available balance for the given currency.
@@ -68,21 +73,36 @@ class PaperExchange:
     def get_recent_candles(
         self, symbol: str, granularity_seconds: int, limit: int
     ) -> pd.DataFrame:
-        """Return recent candles. In paper mode this delegates to data_feed.
+        """Return recent candles by delegating to the live Coinbase client.
 
-        This method is a placeholder — the actual data_feed provides candles
-        in live and paper modes. Returns an empty DataFrame if no data is set.
+        Paper mode reads real market data — this is the authoritative way to get
+        the current price before the WebSocket data_feed has populated _current_prices.
 
         Args:
             symbol: Trading pair.
             granularity_seconds: Candle duration in seconds.
-            limit: Number of candles to return.
+            limit: Number of most-recent candles to return.
 
         Returns:
             DataFrame with columns: time, open, high, low, close, volume.
         """
-        empty_df = pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
-        return empty_df
+        return self._coinbase.get_recent_candles(symbol, granularity_seconds, limit)
+
+    def get_daily_candles(self, symbol: str, days: int) -> pd.DataFrame:
+        """Fetch daily OHLCV candles by delegating to the live Coinbase client.
+
+        Paper mode reads real market data but never places real orders.  Daily
+        candles are used by RangeCalibrator to set the Bollinger Band grid range.
+
+        Args:
+            symbol: Trading pair, e.g. 'SOL-USD'.
+            days: Number of calendar days to look back from now.
+
+        Returns:
+            DataFrame with columns: time, open, high, low, close, volume,
+            sorted oldest to newest.
+        """
+        return self._coinbase.get_daily_candles(symbol, days)
 
     def place_limit_buy(self, symbol: str, base_size: float, limit_price: float) -> str:
         """Record a pending limit buy order.
@@ -266,6 +286,7 @@ class PaperExchange:
         Returns:
             List of order IDs that were filled this tick.
         """
+        self._current_prices[symbol] = latest_price
         filled_order_ids = []
         orders_to_process = list(self.open_orders.keys())
 
@@ -455,15 +476,61 @@ class PaperExchange:
         )
         return True
 
-    def _get_current_price(self, symbol: str) -> float:
-        """Return a placeholder price for order book generation.
+    def get_latest_price(self, symbol: str) -> float:
+        """Return the most recently received price for a symbol.
 
-        In practice the data_feed provides the actual current price.
+        Updated by process_tick.  Falls back to 50000.0 if no tick has arrived yet.
 
         Args:
             symbol: Trading pair.
 
         Returns:
-            A default price of 50000.0.
+            Latest known price as float.
         """
-        return 50000.0
+        return float(self._current_prices.get(symbol, 50000.0))
+
+    def market_buy(self, symbol: str, dollar_amount: float) -> tuple:
+        """Execute a simulated market buy at the current price.
+
+        Deducts dollar_amount * (1 + taker_fee) from the USD balance and
+        credits base_currency with the resulting base size.
+
+        Args:
+            symbol: Trading pair, e.g. 'BTC-USD'.
+            dollar_amount: Amount in USD to spend.
+
+        Returns:
+            Tuple of (fill_price, base_bought, fee).
+        """
+        fill_price = self.get_latest_price(symbol)
+        if fill_price <= 0.0:
+            fill_price = 50000.0
+
+        fee = dollar_amount * self.config.paper_taker_fee_pct
+        total_cost = dollar_amount + fee
+        base_bought = dollar_amount / fill_price
+
+        base_currency = symbol.split("-")[0]
+        self.balance["USD"] = self.balance.get("USD", 0.0) - total_cost
+        self.balance[base_currency] = self.balance.get(base_currency, 0.0) + base_bought
+
+        logger.info(
+            "Paper market buy: %s amount=%.2f price=%.4f size=%.8f fee=%.4f",
+            symbol,
+            dollar_amount,
+            fill_price,
+            base_bought,
+            fee,
+        )
+        return fill_price, base_bought, fee
+
+    def _get_current_price(self, symbol: str) -> float:
+        """Return price for synthetic orderbook generation (internal helper).
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            Current known price or 50000.0 default.
+        """
+        return self.get_latest_price(symbol)

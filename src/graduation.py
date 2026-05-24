@@ -1,109 +1,163 @@
-"""Checks whether paper-trading metrics qualify the bot to trade live."""
+"""Graduation gate — blocks live trading until paper-trading criteria are met.
+
+The criteria were changed from the original scalping metrics (win rate, Sharpe,
+profit factor) to DCA+Grid specific metrics that reflect the long-duration,
+low-turnover nature of those strategies.
+"""
 
 import json
 from datetime import datetime
 from pathlib import Path
 from typing import Dict
+from typing import List
 from typing import Tuple
 
 from src.ledger import Ledger
+from src.metrics import current_drawdown_from_peak
+from src.metrics import grid_cycle_count
 from src.metrics import max_drawdown
-from src.metrics import profit_factor
-from src.metrics import sharpe_ratio
-from src.metrics import win_rate
+from src.metrics import total_return
 
 
 DAYS_ELAPSED_THRESHOLD = 30
-TRADE_COUNT_THRESHOLD = 100
-SHARPE_THRESHOLD = 1.5
-MAX_DRAWDOWN_THRESHOLD = 0.05
-WIN_RATE_THRESHOLD = 0.45
-PROFIT_FACTOR_THRESHOLD = 1.3
+GRID_CYCLES_THRESHOLD = 50
+DCA_BUYS_THRESHOLD = 100
+MAX_DRAWDOWN_THRESHOLD = 0.15
+MAX_SINGLE_DRAWDOWN_THRESHOLD = 0.25
+MIN_TOTAL_RETURN = 0.0
 
 GRADUATION_METRICS_PATH = Path(__file__).parent.parent / "data" / "graduation_metrics.json"
 
 
-def check_graduation_metrics(ledger: Ledger) -> Tuple[bool, Dict]:
+def check_graduation_metrics(
+    ledger: Ledger,
+    dca_enabled: bool = True,
+) -> Tuple[bool, Dict]:
     """Evaluate paper-trading history against live-trading graduation thresholds.
 
-    Pulls all paper-mode trades from the ledger and measures:
-    - Days elapsed between first and last paper trade
-    - Total trade count
-    - Sharpe ratio
-    - Max drawdown
-    - Win rate
-    - Profit factor
+    Criteria (all must pass):
+    - At least 30 days of paper trading
+    - At least 50 completed grid round trips (buy + sell both filled)
+    - At least 100 DCA buys executed (omitted when dca_enabled=False)
+    - Max drawdown < 15%
+    - No single drawdown event > 25%
+    - Total return after fees > 0%
+    - News-feed health (not tracked in ledger — marked as manual check)
 
     The result is written to data/graduation_metrics.json on every call.
 
     Args:
         ledger: Ledger instance to pull paper trades from.
+        dca_enabled: When False the DCA-buys criterion is dropped entirely.
+            Pass config.strategy.dca.enabled from the caller.
 
     Returns:
         Tuple of (is_graduated, report_dict).
-        is_graduated is True only if ALL criteria pass.
-        report_dict contains each criterion with current_value, threshold, and passed.
+        is_graduated is True only if ALL tracked criteria pass.
+        report_dict contains each criterion with current_value, threshold, passed.
     """
     paper_trades = ledger.get_all_trades(mode="paper")
     completed_trades = [t for t in paper_trades if t.get("pnl") is not None]
+    dca_trades = [t for t in paper_trades if t.get("strategy") == "dca"]
 
-    days_elapsed = _compute_days_elapsed(completed_trades)
-    trade_count = len(completed_trades)
-    current_sharpe = sharpe_ratio(completed_trades)
+    days_elapsed = _compute_days_elapsed(paper_trades)
+    completed_cycles = grid_cycle_count(completed_trades)
+    dca_buy_count = len(dca_trades)
     current_max_drawdown = max_drawdown(completed_trades)
-    current_win_rate = win_rate(completed_trades)
-    current_profit_factor = profit_factor(completed_trades)
+    max_single_dd = _compute_max_single_drawdown(ledger)
+    net_return = total_return(completed_trades)
 
     days_passed = days_elapsed >= DAYS_ELAPSED_THRESHOLD
-    count_passed = trade_count >= TRADE_COUNT_THRESHOLD
-    sharpe_passed = current_sharpe >= SHARPE_THRESHOLD
+    cycles_passed = completed_cycles >= GRID_CYCLES_THRESHOLD
+    dca_passed = dca_buy_count >= DCA_BUYS_THRESHOLD
     drawdown_passed = current_max_drawdown <= MAX_DRAWDOWN_THRESHOLD
-    win_rate_passed = current_win_rate >= WIN_RATE_THRESHOLD
-    pf_passed = current_profit_factor >= PROFIT_FACTOR_THRESHOLD
+    single_dd_passed = max_single_dd <= MAX_SINGLE_DRAWDOWN_THRESHOLD
+    return_passed = net_return >= MIN_TOTAL_RETURN
 
-    is_graduated = (
-        days_passed
-        and count_passed
-        and sharpe_passed
-        and drawdown_passed
-        and win_rate_passed
-        and pf_passed
-    )
+    if dca_enabled:
+        is_graduated = (
+            days_passed
+            and cycles_passed
+            and dca_passed
+            and drawdown_passed
+            and single_dd_passed
+            and return_passed
+        )
+    else:
+        is_graduated = (
+            days_passed
+            and cycles_passed
+            and drawdown_passed
+            and single_dd_passed
+            and return_passed
+        )
+
+    per_symbol_cycles: Dict[str, int] = {}
+    grid_paper_trades = [t for t in paper_trades if t.get("strategy") == "grid"]
+    for t in grid_paper_trades:
+        if t.get("pnl") is not None:
+            sym = t.get("symbol", "unknown")
+            per_symbol_cycles[sym] = per_symbol_cycles.get(sym, 0) + 1
+
+    cycles_note = "Buy+sell pairs that both filled"
+    if per_symbol_cycles:
+        breakdown = " / ".join(
+            f"{sym} {cnt}" for sym, cnt in sorted(per_symbol_cycles.items())
+        )
+        cycles_note = f"Buy+sell pairs that both filled — {breakdown}"
+
+    criteria: Dict = {
+        "days_elapsed": {
+            "current_value": days_elapsed,
+            "threshold": DAYS_ELAPSED_THRESHOLD,
+            "passed": days_passed,
+            "note": "Days between first and last paper trade",
+        },
+        "grid_cycles": {
+            "current_value": completed_cycles,
+            "threshold": GRID_CYCLES_THRESHOLD,
+            "passed": cycles_passed,
+            "note": cycles_note,
+            "per_symbol": per_symbol_cycles,
+        },
+    }
+
+    if dca_enabled:
+        criteria["dca_buys"] = {
+            "current_value": dca_buy_count,
+            "threshold": DCA_BUYS_THRESHOLD,
+            "passed": dca_passed,
+            "note": "Total DCA buys executed",
+        }
+
+    criteria["max_drawdown"] = {
+        "current_value": round(current_max_drawdown, 4),
+        "threshold": MAX_DRAWDOWN_THRESHOLD,
+        "passed": drawdown_passed,
+        "note": "Fraction — must stay below 15%",
+    }
+    criteria["max_single_drawdown"] = {
+        "current_value": round(max_single_dd, 4),
+        "threshold": MAX_SINGLE_DRAWDOWN_THRESHOLD,
+        "passed": single_dd_passed,
+        "note": "Worst single drawdown event — must stay below 25%",
+    }
+    criteria["total_return"] = {
+        "current_value": round(net_return, 4),
+        "threshold": MIN_TOTAL_RETURN,
+        "passed": return_passed,
+        "note": "Net realized PnL after fees — any positive value qualifies",
+    }
+    criteria["news_feed_health"] = {
+        "current_value": "not_tracked",
+        "threshold": "95% uptime",
+        "passed": True,
+        "note": "Manual check required — ledger does not log uptime",
+    }
 
     report = {
         "is_graduated": is_graduated,
-        "criteria": {
-            "days_elapsed": {
-                "current_value": days_elapsed,
-                "threshold": DAYS_ELAPSED_THRESHOLD,
-                "passed": days_passed,
-            },
-            "trade_count": {
-                "current_value": trade_count,
-                "threshold": TRADE_COUNT_THRESHOLD,
-                "passed": count_passed,
-            },
-            "sharpe_ratio": {
-                "current_value": round(current_sharpe, 4),
-                "threshold": SHARPE_THRESHOLD,
-                "passed": sharpe_passed,
-            },
-            "max_drawdown": {
-                "current_value": round(current_max_drawdown, 4),
-                "threshold": MAX_DRAWDOWN_THRESHOLD,
-                "passed": drawdown_passed,
-            },
-            "win_rate": {
-                "current_value": round(current_win_rate, 4),
-                "threshold": WIN_RATE_THRESHOLD,
-                "passed": win_rate_passed,
-            },
-            "profit_factor": {
-                "current_value": round(current_profit_factor, 4),
-                "threshold": PROFIT_FACTOR_THRESHOLD,
-                "passed": pf_passed,
-            },
-        },
+        "criteria": criteria,
     }
 
     GRADUATION_METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -113,20 +167,20 @@ def check_graduation_metrics(ledger: Ledger) -> Tuple[bool, Dict]:
     return is_graduated, report
 
 
-def _compute_days_elapsed(completed_trades: list) -> int:
-    """Compute the number of days between the first and last completed trade.
+def _compute_days_elapsed(trades: List[Dict]) -> int:
+    """Compute the number of days between the first and last trade (any strategy).
 
     Args:
-        completed_trades: List of trade dicts with 'entry_time' keys.
+        trades: List of trade dicts with 'entry_time' keys.
 
     Returns:
-        Integer days elapsed. Returns 0 if fewer than 2 trades.
+        Integer days elapsed.  Returns 0 if fewer than 2 trades.
     """
-    if len(completed_trades) < 2:
+    if len(trades) < 2:
         return 0
 
     entry_times = []
-    for trade in completed_trades:
+    for trade in trades:
         entry_time_raw = trade.get("entry_time")
         if entry_time_raw is not None:
             if isinstance(entry_time_raw, str):
@@ -141,3 +195,56 @@ def _compute_days_elapsed(completed_trades: list) -> int:
     latest = max(entry_times)
     delta = latest - earliest
     return delta.days
+
+
+def _compute_max_single_drawdown(ledger: Ledger) -> float:
+    """Compute the worst single-day drawdown from the daily_equity table.
+
+    Iterates daily equity snapshots to find the deepest trough relative to
+    the running peak at that point in time.
+
+    Args:
+        ledger: Ledger with a populated daily_equity table.
+
+    Returns:
+        Worst single drawdown fraction from 0.0 (none) to 1.0 (total loss).
+    """
+    equity_rows = _get_daily_equity_rows(ledger)
+    if len(equity_rows) < 2:
+        return 0.0
+
+    equity_values = []
+    for row in equity_rows:
+        ending = row.get("ending_equity") or row.get("starting_equity") or 0.0
+        equity_values.append(float(ending))
+
+    peak_val = 0.0
+    max_single_dd = 0.0
+    for equity in equity_values:
+        if equity > peak_val:
+            peak_val = equity
+        if peak_val > 0.0:
+            dd = (peak_val - equity) / peak_val
+            if dd > max_single_dd:
+                max_single_dd = dd
+
+    return float(max_single_dd)
+
+
+def _get_daily_equity_rows(ledger: Ledger) -> List[Dict]:
+    """Pull daily_equity rows for paper mode, ordered by date.
+
+    Args:
+        ledger: Ledger instance.
+
+    Returns:
+        List of row dicts ordered by date ascending.
+    """
+    conn = ledger._get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT * FROM daily_equity WHERE mode = 'paper' ORDER BY date"
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return [dict(row) for row in rows]

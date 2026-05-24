@@ -1,8 +1,7 @@
 # Strategy parameters (non-secret, safe to commit)
 
 symbols:
-  - BTC-USD
-  - ETH-USD
+  - SOL-USD
 
 # Risk parameters
 risk_per_trade: 0.005          # 0.5% of equity per trade
@@ -43,3 +42,39 @@ orderbook_depth: 5
 
 # Candle granularity for backtest and paper/live seeding
 candle_granularity_seconds: 300
+
+strategy:
+  mode: "dca_grid"
+
+  dca:
+    enabled: false
+
+  grid:
+    enabled: true
+    symbols:
+      - symbol: "SOL-USD"
+        allocation_pct: 0.30
+      - symbol: "AVAX-USD"
+        allocation_pct: 0.25
+      - symbol: "LINK-USD"
+        allocation_pct: 0.25
+      - symbol: "ETH-USD"
+        allocation_pct: 0.20
+    levels: 20
+    spacing_pct: 0.015
+    bb_period_days: 20
+    bb_std: 2.0
+    recalibration_hour_utc: 0
+    sentiment_pause_threshold: -0.3
+    sentiment_lookback_minutes: 60
+    resume_after_clear_hours: 4
+    extension_halt_threshold: -1.0
+    extension_resume_hours: 6
+    stop_loss_pct: 0.020
+    trailing_activation_pct: 0.010
+    trailing_distance_pct: 0.007
+
+  risk:
+    total_drawdown_halt_pct: 0.20
+    max_grid_buys_per_day: 30
+    per_ticker_exposure_cap_pct: 0.80

@@ -1,4 +1,9 @@
-"""Position sizing and circuit breaker logic for the scalping bot."""
+"""Position sizing and circuit breaker logic.
+
+Scalping circuit breakers (daily loss, max trades, cooldown, max concurrent) are
+preserved for the legacy scalping mode.  DCA+Grid uses the new drawdown-based
+halt and per-ticker exposure cap; those are checked via separate helper methods.
+"""
 
 import logging
 import math
@@ -13,10 +18,11 @@ logger = logging.getLogger(__name__)
 
 
 class RiskManager:
-    """Tracks daily trading state and enforces circuit breakers.
+    """Tracks trading state and enforces circuit breakers.
 
-    All circuit breakers are checked before every position open. If any
-    breaker is tripped, no new positions are allowed.
+    Scalping mode: can_open_position() gates every new position.
+    DCA+Grid mode: can_grid_buy(), check_total_drawdown_halt(), and
+    check_per_ticker_exposure() are used instead of can_open_position().
     """
 
     def __init__(self, config: Config, starting_equity: float) -> None:
@@ -24,26 +30,32 @@ class RiskManager:
 
         Args:
             config: Bot configuration.
-            starting_equity: Account equity at the start of the day.
+            starting_equity: Account equity at the start of the session.
         """
         self.config = config
         self.starting_equity_today = starting_equity
+        self.peak_equity = starting_equity
         self.realized_pnl_today = 0.0
         self.trades_today = 0
+        self.grid_buys_today = 0
         self.last_loss_time: Optional[datetime] = None
+        # Scalping-only field kept for backward compat.
         self.current_open_positions = 0
 
-    def can_open_position(self, current_equity: float) -> Tuple[bool, str]:
-        """Check all circuit breakers and return whether a position can be opened.
+    # -----------------------------------------------------------------------
+    # Scalping gate (unchanged for legacy mode)
+    # -----------------------------------------------------------------------
 
-        Checks are evaluated in order. The first one that fails is reported.
+    def can_open_position(self, current_equity: float) -> Tuple[bool, str]:
+        """Check all scalping circuit breakers.
+
+        Checks are evaluated in order; the first failure is reported.
 
         Args:
             current_equity: Current account equity.
 
         Returns:
             Tuple of (can_open, reason_string).
-            can_open is True only if all circuit breakers pass.
         """
         daily_ok, daily_reason = self._check_daily_loss_breaker(current_equity)
         if not daily_ok:
@@ -72,10 +84,8 @@ class RiskManager:
     ) -> float:
         """Compute position size in base currency using risk-based sizing.
 
-        Formula: risk_dollars = equity * risk_per_trade (capped at 0.5%).
-        stop_distance = entry_price - stop_price.
-        size = risk_dollars / stop_distance.
-        Rounded down to 8 decimal places (exchange minimum increment).
+        Scalping-only helper.  Risk is capped at 0.5% of equity regardless
+        of config to prevent over-sizing.
 
         Args:
             equity: Current account equity in quote currency.
@@ -86,7 +96,7 @@ class RiskManager:
             Position size in base currency, floored to 8 decimal places.
 
         Raises:
-            ValueError: If stop_price >= entry_price (no stop distance).
+            ValueError: If stop_price >= entry_price.
         """
         if stop_price >= entry_price:
             raise ValueError(
@@ -101,12 +111,12 @@ class RiskManager:
         return float(floored_size)
 
     def record_trade_open(self) -> None:
-        """Increment daily trade count and open position counter."""
+        """Increment daily trade count and open position counter (scalping)."""
         self.trades_today = self.trades_today + 1
         self.current_open_positions = self.current_open_positions + 1
 
     def record_trade_close(self, pnl: float) -> None:
-        """Update daily PnL, decrement open positions, record loss time if applicable.
+        """Update daily PnL, decrement open positions, record loss time (scalping).
 
         Args:
             pnl: Realized profit or loss for the trade just closed.
@@ -117,7 +127,7 @@ class RiskManager:
             self.last_loss_time = datetime.now(tz=timezone.utc)
 
     def reset_for_new_day(self, equity: float) -> None:
-        """Reset all daily state at UTC midnight.
+        """Reset all daily counters at UTC midnight.
 
         Args:
             equity: Current equity to use as the new day's starting equity.
@@ -125,10 +135,122 @@ class RiskManager:
         self.starting_equity_today = equity
         self.realized_pnl_today = 0.0
         self.trades_today = 0
+        self.grid_buys_today = 0
         self.last_loss_time = None
+
+    def update_peak_equity(self, current_equity: float) -> None:
+        """Update the all-time peak equity if current_equity is a new high.
+
+        Called periodically by the DCA/Grid strategies to keep the drawdown
+        circuit breaker calibrated.
+
+        Args:
+            current_equity: Latest total equity estimate.
+        """
+        is_new_high = current_equity > self.peak_equity
+        if is_new_high:
+            self.peak_equity = current_equity
+
+    # -----------------------------------------------------------------------
+    # DCA + Grid circuit breakers
+    # -----------------------------------------------------------------------
+
+    def can_grid_buy(self) -> Tuple[bool, str]:
+        """Check whether a new grid buy order is permitted today.
+
+        Counts only grid buy orders, not DCA purchases or grid sells.
+        The daily limit is config.strategy.risk.max_grid_buys_per_day.
+
+        Returns:
+            Tuple of (can_buy, reason_string).
+        """
+        max_buys = self.config.strategy.risk.max_grid_buys_per_day
+        limit_reached = self.grid_buys_today >= max_buys
+        if limit_reached:
+            reason = (
+                f"Max grid buys per day ({max_buys}) reached. "
+                f"Today's count: {self.grid_buys_today}"
+            )
+            return False, reason
+        return True, "grid buy count within limit"
+
+    def record_grid_buy(self) -> None:
+        """Increment the daily grid buy counter."""
+        self.grid_buys_today = self.grid_buys_today + 1
+
+    def check_total_drawdown_halt(self, current_equity: float) -> Tuple[bool, str]:
+        """Check whether the all-time drawdown circuit breaker should fire.
+
+        If equity is more than total_drawdown_halt_pct below the peak,
+        all new buys (DCA and grid) should be halted.  Sells may continue.
+
+        Args:
+            current_equity: Current total equity (cash + open position values).
+
+        Returns:
+            Tuple of (should_halt, reason_string).
+            should_halt is True when buys must be suspended.
+        """
+        halt_pct = self.config.strategy.risk.total_drawdown_halt_pct
+        if self.peak_equity <= 0.0:
+            return False, "no peak equity established yet"
+
+        drawdown = (self.peak_equity - current_equity) / self.peak_equity
+        breaker_tripped = drawdown >= halt_pct
+        if breaker_tripped:
+            reason = (
+                f"Drawdown halt: equity={current_equity:.2f} peak={self.peak_equity:.2f} "
+                f"drawdown={drawdown * 100:.1f}% >= {halt_pct * 100:.1f}%"
+            )
+            logger.warning("Drawdown circuit breaker: %s", reason)
+            return True, reason
+
+        return False, f"drawdown {drawdown * 100:.1f}% within limit"
+
+    def check_per_ticker_exposure(
+        self,
+        ticker_position_value: float,
+        sub_strategy_allocation: float,
+        cap_pct: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Check whether adding to a position would breach the per-ticker exposure cap.
+
+        Args:
+            ticker_position_value: Current market value of open positions in this ticker.
+            sub_strategy_allocation: Total equity allocated to this sub-strategy.
+            cap_pct: Maximum fraction of sub-strategy allocation allowed in one ticker.
+                     Defaults to config.strategy.risk.per_ticker_exposure_cap_pct.
+
+        Returns:
+            Tuple of (under_cap, reason_string).
+            under_cap is True when it is safe to add more.
+        """
+        if cap_pct is None:
+            cap_pct = self.config.strategy.risk.per_ticker_exposure_cap_pct
+
+        if sub_strategy_allocation <= 0.0:
+            return False, "sub-strategy allocation is zero"
+
+        exposure_fraction = ticker_position_value / sub_strategy_allocation
+        at_or_above_cap = exposure_fraction >= cap_pct
+        if at_or_above_cap:
+            reason = (
+                f"Per-ticker cap reached: position_value={ticker_position_value:.2f} "
+                f"allocation={sub_strategy_allocation:.2f} "
+                f"exposure={exposure_fraction * 100:.1f}% >= cap={cap_pct * 100:.1f}%"
+            )
+            return False, reason
+
+        return True, f"exposure {exposure_fraction * 100:.1f}% under cap"
+
+    # -----------------------------------------------------------------------
+    # Scalping private helpers (unchanged)
+    # -----------------------------------------------------------------------
 
     def _check_daily_loss_breaker(self, current_equity: float) -> Tuple[bool, str]:
         """Check whether daily realized PnL has breached the circuit breaker threshold.
+
+        Scalping-mode only.  DCA+Grid uses check_total_drawdown_halt instead.
 
         Args:
             current_equity: Current account equity.
@@ -150,7 +272,7 @@ class RiskManager:
         return True, "daily loss within limit"
 
     def _check_max_trades(self) -> Tuple[bool, str]:
-        """Check whether the maximum daily trade count has been reached.
+        """Check whether the maximum daily trade count has been reached (scalping).
 
         Returns:
             Tuple of (passes, reason_string).
@@ -165,7 +287,7 @@ class RiskManager:
         return True, "trade count within limit"
 
     def _check_cooldown(self) -> Tuple[bool, str]:
-        """Check whether the cooldown period after a loss has elapsed.
+        """Check whether the cooldown period after a loss has elapsed (scalping).
 
         Returns:
             Tuple of (passes, reason_string).
@@ -188,7 +310,7 @@ class RiskManager:
         return True, "cooldown elapsed"
 
     def _check_max_concurrent(self) -> Tuple[bool, str]:
-        """Check whether the maximum number of concurrent positions is already open.
+        """Check whether the maximum number of concurrent positions is already open (scalping).
 
         Returns:
             Tuple of (passes, reason_string).

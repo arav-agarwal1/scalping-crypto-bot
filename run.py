@@ -3,32 +3,63 @@
 import argparse
 import asyncio
 import logging
+import logging.handlers
 import signal
 import sys
 from datetime import datetime
 from datetime import timezone
+from pathlib import Path
 from typing import Optional
+
+import pandas as pd
 
 from rich.console import Console
 from rich.table import Table
 
 from src.backtest import BacktestEngine
 from src.config import load_config
+from src.dca_strategy import DCAStrategy
 from src.data_feed import DataFeed
 from src.exchange import CoinbaseExchange
 from src.executor import Executor
 from src.graduation import check_graduation_metrics
+from src.grid_strategy import GridStrategy
 from src.ledger import Ledger
 from src.metrics import summary as compute_summary
 from src.news_feed import NewsFeed
 from src.notifier import Notifier
 from src.paper_exchange import PaperExchange
+from src.range_calibrator import RangeCalibrator
 from src.risk import RiskManager
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s — %(message)s"
+_LOGS_DIR = Path(__file__).parent / "logs"
+_LOGS_DIR.mkdir(exist_ok=True)
+
+_root_logger = logging.getLogger()
+_root_logger.setLevel(logging.INFO)
+
+_console_handler = logging.StreamHandler(sys.stdout)
+_console_handler.setLevel(logging.INFO)
+_console_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+_root_logger.addHandler(_console_handler)
+
+_daily_handler = logging.handlers.TimedRotatingFileHandler(
+    filename=str(_LOGS_DIR / "scalper.log"),
+    when="midnight",
+    utc=True,
+    backupCount=30,
 )
+_daily_handler.suffix = "%Y-%m-%d"
+_daily_handler.setLevel(logging.INFO)
+_daily_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+_root_logger.addHandler(_daily_handler)
+
+_error_handler = logging.FileHandler(str(_LOGS_DIR / "errors.log"))
+_error_handler.setLevel(logging.WARNING)
+_error_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+_root_logger.addHandler(_error_handler)
+
 logger = logging.getLogger(__name__)
 console = Console()
 
@@ -63,6 +94,16 @@ def parse_args() -> argparse.Namespace:
         help="Lookback period in days for backtest mode",
     )
     parser.add_argument(
+        "--start",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help=(
+            "End date for the backtest window (ISO format). "
+            "The window covers --days days ending on this date. "
+            "Defaults to today if omitted."
+        ),
+    )
+    parser.add_argument(
         "--report",
         action="store_true",
         help="Print current metrics and graduation status without trading",
@@ -70,14 +111,15 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def print_report(ledger: Ledger, console: Console) -> None:
+def print_report(ledger: Ledger, console: Console, dca_enabled: bool = True) -> None:
     """Print a human-readable report of current paper-trading metrics.
 
     Args:
         ledger: Ledger to read trades from.
         console: Rich console for output.
+        dca_enabled: Whether DCA is active (controls which graduation criteria appear).
     """
-    is_graduated, report = check_graduation_metrics(ledger)
+    is_graduated, report = check_graduation_metrics(ledger, dca_enabled=dca_enabled)
     criteria = report.get("criteria", {})
 
     table = Table(
@@ -136,22 +178,58 @@ def print_graduation_report(report: dict) -> None:
         )
 
 
-def run_backtest(config, ledger: Ledger) -> None:
+def run_backtest(
+    config,
+    ledger: Ledger,
+    lookback_days: int = 30,
+    end_date: Optional[datetime] = None,
+) -> None:
     """Run the backtest engine.
+
+    Routes to DCA+Grid or legacy scalping backtest based on strategy mode.
 
     Args:
         config: Bot configuration with mode, symbols, etc.
         ledger: Ledger for recording simulated trades.
+        lookback_days: Number of historical days to simulate.
+        end_date: End of the backtest window (inclusive). Defaults to now.
     """
     engine = BacktestEngine(config, ledger)
-    args = parse_args()
+    date_label = end_date.date().isoformat() if end_date is not None else "today"
 
-    symbols = config.symbols
-    lookback_days = args.days
+    is_dca_grid_mode = config.strategy.mode == "dca_grid"
+    if is_dca_grid_mode:
+        dca_symbol = config.strategy.dca.symbol
+        # TODO: multi-symbol grid backtest — currently simulates only the first symbol
+        grid_symbol = (
+            config.strategy.grid.symbols[0].symbol
+            if config.strategy.grid.symbols
+            else "SOL-USD"
+        )
+        btc_candles = pd.DataFrame()
+        if config.strategy.dca.enabled:
+            console.print(
+                f"Loading DCA candles ({dca_symbol}, {lookback_days}d ending {date_label})..."
+            )
+            btc_candles = engine.load_historical_candles(dca_symbol, lookback_days, end_date=end_date)
+        console.print(
+            f"Loading Grid candles for Grid ({grid_symbol}, {lookback_days}d ending {date_label})..."
+        )
+        grid_candles = engine.load_historical_candles(grid_symbol, lookback_days, end_date=end_date)
 
-    for symbol in symbols:
-        console.print(f"Loading historical candles for {symbol} ({lookback_days} days)...")
-        candles_df = engine.load_historical_candles(symbol, lookback_days)
+        if len(btc_candles) == 0 and config.strategy.dca.enabled:
+            console.print(f"[yellow]No candles loaded for {dca_symbol}.[/yellow]")
+        if len(grid_candles) == 0:
+            console.print(f"[yellow]No candles loaded for {grid_symbol}.[/yellow]")
+
+        engine.run_dca_grid_backtest(btc_candles, grid_candles)
+        return
+
+    for symbol in config.symbols:
+        console.print(
+            f"Loading historical candles for {symbol} ({lookback_days}d ending {date_label})..."
+        )
+        candles_df = engine.load_historical_candles(symbol, lookback_days, end_date=end_date)
 
         if len(candles_df) == 0:
             console.print(f"[yellow]No candles loaded for {symbol}, skipping.[/yellow]")
@@ -160,8 +238,71 @@ def run_backtest(config, ledger: Ledger) -> None:
         engine.run(symbol, candles_df)
 
 
+async def run_dca_grid_loop(config, ledger: Ledger) -> None:
+    """Concurrent DCA + Grid trading loop for paper and live modes.
+
+    Runs DCAStrategy and GridStrategy as concurrent coroutines via asyncio.gather.
+    Shutdown on SIGINT cancels both strategies cleanly.
+
+    Args:
+        config: Bot configuration.
+        ledger: Ledger for trade recording.
+    """
+    notifier = Notifier(config.discord_webhook_url)
+    news_feed = NewsFeed(config)
+
+    if config.mode == "live":
+        exchange = CoinbaseExchange(config)
+    else:
+        exchange = PaperExchange(config)
+
+    starting_equity = exchange.get_balance("USD")
+
+    await news_feed.start()
+    await asyncio.sleep(2.0)
+
+    console.print(f"\n[bold green]{config.mode.upper()} DCA+Grid mode started.[/bold green]")
+    console.print(f"Starting equity: ${starting_equity:,.2f}\n")
+
+    strategy_coroutines = []
+
+    dca_enabled = config.strategy.dca.enabled
+    if dca_enabled:
+        dca_strategy = DCAStrategy(config, exchange, news_feed, ledger, notifier)
+        strategy_coroutines.append(dca_strategy.run())
+        console.print(
+            f"[dim]DCA: {config.strategy.dca.symbol} "
+            f"${config.strategy.dca.dollar_amount} every {config.strategy.dca.interval_hours}h[/dim]"
+        )
+
+    grid_enabled = config.strategy.grid.enabled
+    if grid_enabled:
+        range_calibrator = RangeCalibrator(config, exchange)
+        grid_strategy = GridStrategy(config, exchange, news_feed, ledger, notifier, range_calibrator)
+        strategy_coroutines.append(grid_strategy.run())
+        for sym_alloc in config.strategy.grid.symbols:
+            console.print(
+                f"[dim]Grid: {sym_alloc.symbol} {sym_alloc.allocation_pct * 100:.0f}% "
+                f"{config.strategy.grid.levels} levels @ "
+                f"{config.strategy.grid.spacing_pct * 100:.1f}% spacing[/dim]"
+            )
+
+    if len(strategy_coroutines) == 0:
+        console.print("[yellow]No strategies enabled in config — nothing to run.[/yellow]")
+        await news_feed.stop()
+        return
+
+    try:
+        await asyncio.gather(*strategy_coroutines)
+    except asyncio.CancelledError:
+        logger.info("DCA+Grid strategies cancelled — shutting down")
+    finally:
+        await news_feed.stop()
+        console.print("[bold]DCA+Grid bot shut down cleanly.[/bold]")
+
+
 async def run_trading_loop(config, ledger: Ledger) -> None:
-    """Main async trading loop for paper and live modes.
+    """Main async trading loop for paper and live modes (legacy scalping).
 
     Args:
         config: Bot configuration.
@@ -291,12 +432,14 @@ def main() -> None:
     config = load_config(args)
     ledger = Ledger(_LEDGER_PATH)
 
+    dca_enabled = config.strategy.dca.enabled
+
     if args.report:
-        print_report(ledger, console)
+        print_report(ledger, console, dca_enabled=dca_enabled)
         return
 
     if config.mode == "live":
-        is_graduated, report = check_graduation_metrics(ledger)
+        is_graduated, report = check_graduation_metrics(ledger, dca_enabled=dca_enabled)
         if not is_graduated:
             print_graduation_report(report)
             console.print(
@@ -306,10 +449,21 @@ def main() -> None:
             sys.exit(1)
 
     if config.mode == "backtest":
-        run_backtest(config, ledger)
+        end_date: Optional[datetime] = None
+        if args.start is not None:
+            try:
+                end_date = datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
+            except ValueError:
+                console.print(f"[red]Invalid --start date '{args.start}'. Use YYYY-MM-DD format.[/red]")
+                sys.exit(1)
+        run_backtest(config, ledger, lookback_days=args.days, end_date=end_date)
         return
 
-    asyncio.run(run_trading_loop(config, ledger))
+    is_dca_grid = config.strategy.mode == "dca_grid"
+    if is_dca_grid:
+        asyncio.run(run_dca_grid_loop(config, ledger))
+    else:
+        asyncio.run(run_trading_loop(config, ledger))
 
 
 if __name__ == "__main__":

@@ -218,6 +218,118 @@ def average_trade_duration_minutes(trades: List[Dict]) -> float:
     return float(average_minutes)
 
 
+def grid_cycle_count(trades: List[Dict]) -> int:
+    """Count the number of completed grid round trips (buy + sell both filled).
+
+    A round trip is identified by a trade with strategy='grid' that has both
+    an entry_price and an exit_price (pnl is not None).
+
+    Applies to: Grid sub-strategy.
+
+    Args:
+        trades: List of trade dicts from the ledger.
+
+    Returns:
+        Count of completed grid cycles.
+    """
+    grid_trades = [t for t in trades if t.get("strategy") == "grid"]
+    completed = [t for t in grid_trades if t.get("pnl") is not None]
+    return len(completed)
+
+
+def dca_summary(trades: List[Dict], current_price: float) -> Dict:
+    """Compute DCA position summary from the trade ledger.
+
+    Applies to: DCA sub-strategy.
+
+    Args:
+        trades: List of trade dicts from the ledger.
+        current_price: Current market price of the DCA ticker.
+
+    Returns:
+        Dict with keys: total_invested, total_base_bought, avg_cost_basis,
+        current_value, unrealized_pnl, unrealized_pnl_pct, buy_count.
+    """
+    dca_trades = [t for t in trades if t.get("strategy") == "dca"]
+
+    total_invested = 0.0
+    total_base_bought = 0.0
+
+    for trade in dca_trades:
+        entry_price = trade.get("entry_price") or 0.0
+        size = trade.get("size") or 0.0
+        cost = entry_price * size
+        total_invested = total_invested + cost
+        total_base_bought = total_base_bought + size
+
+    if total_base_bought > 0.0:
+        avg_cost_basis = total_invested / total_base_bought
+    else:
+        avg_cost_basis = 0.0
+
+    current_value = total_base_bought * current_price
+    unrealized_pnl = current_value - total_invested
+
+    if total_invested > 0.0:
+        unrealized_pnl_pct = unrealized_pnl / total_invested
+    else:
+        unrealized_pnl_pct = 0.0
+
+    return {
+        "total_invested": total_invested,
+        "total_base_bought": total_base_bought,
+        "avg_cost_basis": avg_cost_basis,
+        "current_value": current_value,
+        "unrealized_pnl": unrealized_pnl,
+        "unrealized_pnl_pct": unrealized_pnl_pct,
+        "buy_count": len(dca_trades),
+    }
+
+
+def peak_equity(equity_history: List[float]) -> float:
+    """Return the maximum equity value seen in the history.
+
+    Applies to: both sub-strategies (used for drawdown computation).
+
+    Args:
+        equity_history: List of equity snapshots in chronological order.
+
+    Returns:
+        Maximum equity value.  Returns 0.0 if the list is empty.
+    """
+    if len(equity_history) == 0:
+        return 0.0
+    return float(max(equity_history))
+
+
+def current_drawdown_from_peak(equity_history: List[float]) -> float:
+    """Compute the current drawdown as a fraction of the peak equity.
+
+    Drawdown = (peak - current) / peak.  Returns 0.0 if peak is zero or
+    the history is empty.
+
+    Applies to: both sub-strategies (total-drawdown circuit breaker).
+
+    Args:
+        equity_history: List of equity snapshots in chronological order.
+
+    Returns:
+        Current drawdown fraction from 0.0 (no drawdown) to 1.0 (total loss).
+    """
+    if len(equity_history) == 0:
+        return 0.0
+
+    peak_val = peak_equity(equity_history)
+    if peak_val <= 0.0:
+        return 0.0
+
+    current_val = float(equity_history[-1])
+    drawdown = (peak_val - current_val) / peak_val
+    if drawdown < 0.0:
+        drawdown = 0.0
+    return float(drawdown)
+
+
 def summary(trades: List[Dict]) -> Dict:
     """Compute and return all metrics in one dict.
 

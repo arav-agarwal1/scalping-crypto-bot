@@ -1,4 +1,9 @@
-"""Order lifecycle management — entry, OCO simulation, trailing stop, exit."""
+"""Order lifecycle management.
+
+The Executor class manages the full scalping trade lifecycle: entry → OCO → exit.
+The OCO trailing-stop logic is scalping-only; DCA and Grid orders bypass it via
+the standalone helper methods place_market_buy, place_grid_buy, place_grid_sell.
+"""
 
 import asyncio
 import logging

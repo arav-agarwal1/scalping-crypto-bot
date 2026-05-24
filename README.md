@@ -77,8 +77,11 @@ The bot checks these every time `--mode live` is invoked. If any criterion fails
 ## Commands
 
 ```bash
-# Backtest on 60 days of BTC-USD history
-python run.py --mode backtest --days 60 --symbol BTC-USD
+# Backtest on the 60 days ending today
+python run.py --mode backtest --days 60
+
+# Backtest on a specific historical window (30 days ending 2025-12-01)
+python run.py --mode backtest --days 30 --start 2025-12-01
 
 # Start paper trading (uses symbols from config.yaml)
 python run.py --mode paper

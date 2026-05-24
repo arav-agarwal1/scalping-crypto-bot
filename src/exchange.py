@@ -131,6 +131,56 @@ class CoinbaseExchange:
             df = df.sort_values("time").reset_index(drop=True)
         return df
 
+    def get_daily_candles(self, symbol: str, days: int) -> pd.DataFrame:
+        """Fetch the last `days` daily OHLCV candles from Coinbase.
+
+        Paginates automatically if days > 300 (the API's per-request maximum).
+
+        Args:
+            symbol: Trading pair, e.g. 'SOL-USD'.
+            days: Number of calendar days to look back from now.
+
+        Returns:
+            DataFrame with columns: time, open, high, low, close, volume,
+            sorted oldest to newest.
+        """
+        end_time = int(time.time())
+        start_time = end_time - days * 86400
+
+        all_rows = []
+        _BATCH_DAYS = 300
+        batch_start = start_time
+
+        while batch_start < end_time:
+            batch_end = min(batch_start + _BATCH_DAYS * 86400, end_time)
+            try:
+                response = self._call_with_retry(
+                    lambda: self._client.get_candles(
+                        product_id=symbol,
+                        start=str(batch_start),
+                        end=str(batch_end),
+                        granularity="ONE_DAY",
+                    )
+                )
+                for candle in response.candles:
+                    all_rows.append({
+                        "time": int(candle.start),
+                        "open": float(candle.open),
+                        "high": float(candle.high),
+                        "low": float(candle.low),
+                        "close": float(candle.close),
+                        "volume": float(candle.volume),
+                    })
+            except Exception as exc:
+                logger.error("Error fetching daily candles for %s: %s", symbol, exc)
+
+            batch_start = batch_end
+
+        df = pd.DataFrame(all_rows)
+        if len(df) > 0:
+            df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
+        return df
+
     def place_limit_buy(self, symbol: str, base_size: float, limit_price: float) -> str:
         """Place a GTC limit buy order.
 

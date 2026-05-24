@@ -11,8 +11,124 @@ from dotenv import load_dotenv
 
 
 @dataclass
+class DCAConfig:
+    """Configuration for the DCA sub-strategy."""
+
+    enabled: bool
+    symbol: str
+    allocation_pct: float
+    interval_hours: int
+    dollar_amount: float
+    sentiment_pause_threshold: float
+    sentiment_lookback_minutes: int
+    resume_after_clear_hours: int
+
+
+@dataclass
+class SymbolAllocationConfig:
+    """Per-symbol capital allocation for the multi-symbol grid."""
+
+    symbol: str
+    allocation_pct: float
+
+
+@dataclass
+class GridConfig:
+    """Configuration for the Grid sub-strategy.
+
+    symbols: ordered list of (symbol, allocation_pct) pairs that must sum to 1.0.
+    Allocation validation is enforced at load time in _parse_strategy_config.
+    """
+
+    enabled: bool
+    symbols: List[SymbolAllocationConfig]
+    levels: int
+    spacing_pct: float
+    bb_period_days: int
+    bb_std: float
+    recalibration_hour_utc: int
+    sentiment_pause_threshold: float
+    sentiment_lookback_minutes: int
+    resume_after_clear_hours: int
+    # Extension halt: pause buys when price drops > |threshold| band-widths below lower BB.
+    # Ratio = (current_price - bb_lower) / band_width; halt when ratio < threshold (e.g. < -1.0).
+    extension_halt_threshold: float = -1.0
+    extension_resume_hours: int = 6
+    stop_loss_pct: float = 0.020
+    trailing_activation_pct: float = 0.010
+    trailing_distance_pct: float = 0.007
+
+
+@dataclass
+class StrategyRiskConfig:
+    """Risk limits specific to the DCA+Grid strategy."""
+
+    total_drawdown_halt_pct: float
+    max_grid_buys_per_day: int
+    per_ticker_exposure_cap_pct: float
+
+
+@dataclass
+class StrategyConfig:
+    """Top-level strategy configuration block."""
+
+    mode: str
+    dca: DCAConfig
+    grid: GridConfig
+    risk: StrategyRiskConfig
+
+
+def _default_strategy_config() -> StrategyConfig:
+    """Return a default StrategyConfig matching config.yaml defaults.
+
+    Used as the field default_factory so tests that don't load config.yaml
+    still get sensible values.
+    """
+    return StrategyConfig(
+        mode="dca_grid",
+        dca=DCAConfig(
+            enabled=True,
+            symbol="BTC-USD",
+            allocation_pct=0.60,
+            interval_hours=6,
+            dollar_amount=25.0,
+            sentiment_pause_threshold=-0.3,
+            sentiment_lookback_minutes=60,
+            resume_after_clear_hours=4,
+        ),
+        grid=GridConfig(
+            enabled=True,
+            symbols=[
+                SymbolAllocationConfig(symbol="SOL-USD", allocation_pct=0.30),
+                SymbolAllocationConfig(symbol="AVAX-USD", allocation_pct=0.25),
+                SymbolAllocationConfig(symbol="LINK-USD", allocation_pct=0.25),
+                SymbolAllocationConfig(symbol="ETH-USD", allocation_pct=0.20),
+            ],
+            levels=20,
+            spacing_pct=0.015,
+            bb_period_days=20,
+            bb_std=2.0,
+            recalibration_hour_utc=0,
+            sentiment_pause_threshold=-0.3,
+            sentiment_lookback_minutes=60,
+            resume_after_clear_hours=4,
+            extension_halt_threshold=-1.0,
+            extension_resume_hours=6,
+            stop_loss_pct=0.020,
+            trailing_activation_pct=0.010,
+            trailing_distance_pct=0.007,
+        ),
+        risk=StrategyRiskConfig(
+            total_drawdown_halt_pct=0.20,
+            max_grid_buys_per_day=30,
+            per_ticker_exposure_cap_pct=0.80,
+        ),
+    )
+
+
+@dataclass
 class Config:
-    """All runtime configuration for the scalping bot."""
+    """All runtime configuration for the bot."""
 
     mode: str
     coinbase_api_key_name: str
@@ -30,16 +146,18 @@ class Config:
     paper_starting_equity: float
     paper_maker_fee_pct: float
     paper_taker_fee_pct: float
-    ema_short_period: int
-    ema_long_period: int
-    rsi_period: int
-    volume_zscore_period: int
-    candle_granularity_seconds: int
-    orderbook_imbalance_threshold: float
-    orderbook_depth: int
+    # Fields with defaults so existing test helpers continue to compile
+    ema_short_period: int = 21
+    ema_long_period: int = 55
+    rsi_period: int = 14
+    volume_zscore_period: int = 20
+    candle_granularity_seconds: int = 300
+    orderbook_imbalance_threshold: float = 0.55
+    orderbook_depth: int = 5
+    strategy: StrategyConfig = field(default_factory=_default_strategy_config)
 
 
-def load_config(args=None) -> Config:
+def load_config(args=None) -> "Config":
     """Load configuration from .env and config.yaml.
 
     Args:
@@ -83,13 +201,15 @@ def load_config(args=None) -> Config:
     paper_starting_equity = float(yaml_data.get("paper_starting_equity", 10000.0))
     paper_maker_fee_pct = float(yaml_data.get("paper_maker_fee_pct", 0.004))
     paper_taker_fee_pct = float(yaml_data.get("paper_taker_fee_pct", 0.006))
-    ema_short_period = int(yaml_data.get("ema_short_period", 9))
-    ema_long_period = int(yaml_data.get("ema_long_period", 21))
+    ema_short_period = int(yaml_data.get("ema_short_period", 21))
+    ema_long_period = int(yaml_data.get("ema_long_period", 55))
     rsi_period = int(yaml_data.get("rsi_period", 14))
     volume_zscore_period = int(yaml_data.get("volume_zscore_period", 20))
-    candle_granularity_seconds = int(yaml_data.get("candle_granularity_seconds", 60))
+    candle_granularity_seconds = int(yaml_data.get("candle_granularity_seconds", 300))
     orderbook_imbalance_threshold = float(yaml_data.get("orderbook_imbalance_threshold", 0.55))
     orderbook_depth = int(yaml_data.get("orderbook_depth", 5))
+
+    strategy = _parse_strategy_config(yaml_data)
 
     config = Config(
         mode=mode,
@@ -115,8 +235,85 @@ def load_config(args=None) -> Config:
         candle_granularity_seconds=candle_granularity_seconds,
         orderbook_imbalance_threshold=orderbook_imbalance_threshold,
         orderbook_depth=orderbook_depth,
+        strategy=strategy,
     )
     return config
+
+
+def _parse_strategy_config(yaml_data: dict) -> StrategyConfig:
+    """Parse the strategy section of config.yaml into a StrategyConfig.
+
+    Falls back to defaults for any missing keys.
+
+    Args:
+        yaml_data: Parsed config.yaml content.
+
+    Returns:
+        Populated StrategyConfig.
+    """
+    strategy_data = yaml_data.get("strategy", {})
+    strategy_mode = strategy_data.get("mode", "dca_grid")
+
+    dca_data = strategy_data.get("dca", {})
+    dca = DCAConfig(
+        enabled=bool(dca_data.get("enabled", True)),
+        symbol=str(dca_data.get("symbol", "BTC-USD")),
+        allocation_pct=float(dca_data.get("allocation_pct", 0.60)),
+        interval_hours=int(dca_data.get("interval_hours", 6)),
+        dollar_amount=float(dca_data.get("dollar_amount", 25.0)),
+        sentiment_pause_threshold=float(dca_data.get("sentiment_pause_threshold", -0.3)),
+        sentiment_lookback_minutes=int(dca_data.get("sentiment_lookback_minutes", 60)),
+        resume_after_clear_hours=int(dca_data.get("resume_after_clear_hours", 4)),
+    )
+
+    grid_data = strategy_data.get("grid", {})
+
+    raw_symbols = grid_data.get("symbols", [])
+    grid_symbols = []
+    for entry in raw_symbols:
+        grid_symbols.append(
+            SymbolAllocationConfig(
+                symbol=str(entry.get("symbol", "")),
+                allocation_pct=float(entry.get("allocation_pct", 0.0)),
+            )
+        )
+
+    if len(grid_symbols) > 0:
+        total_alloc = sum(sc.allocation_pct for sc in grid_symbols)
+        alloc_valid = abs(total_alloc - 1.0) <= 0.001
+        if not alloc_valid:
+            raise ValueError(
+                f"Grid symbol allocations must sum to 1.0 "
+                f"(got {total_alloc:.4f} across {len(grid_symbols)} symbols). "
+                f"Check strategy.grid.symbols in config.yaml."
+            )
+
+    grid = GridConfig(
+        enabled=bool(grid_data.get("enabled", True)),
+        symbols=grid_symbols,
+        levels=int(grid_data.get("levels", 20)),
+        spacing_pct=float(grid_data.get("spacing_pct", 0.015)),
+        bb_period_days=int(grid_data.get("bb_period_days", 20)),
+        bb_std=float(grid_data.get("bb_std", 2.0)),
+        recalibration_hour_utc=int(grid_data.get("recalibration_hour_utc", 0)),
+        sentiment_pause_threshold=float(grid_data.get("sentiment_pause_threshold", -0.3)),
+        sentiment_lookback_minutes=int(grid_data.get("sentiment_lookback_minutes", 60)),
+        resume_after_clear_hours=int(grid_data.get("resume_after_clear_hours", 4)),
+        extension_halt_threshold=float(grid_data.get("extension_halt_threshold", -1.0)),
+        extension_resume_hours=int(grid_data.get("extension_resume_hours", 6)),
+        stop_loss_pct=float(grid_data.get("stop_loss_pct", 0.020)),
+        trailing_activation_pct=float(grid_data.get("trailing_activation_pct", 0.010)),
+        trailing_distance_pct=float(grid_data.get("trailing_distance_pct", 0.007)),
+    )
+
+    risk_data = strategy_data.get("risk", {})
+    risk = StrategyRiskConfig(
+        total_drawdown_halt_pct=float(risk_data.get("total_drawdown_halt_pct", 0.20)),
+        max_grid_buys_per_day=int(risk_data.get("max_grid_buys_per_day", 30)),
+        per_ticker_exposure_cap_pct=float(risk_data.get("per_ticker_exposure_cap_pct", 0.80)),
+    )
+
+    return StrategyConfig(mode=strategy_mode, dca=dca, grid=grid, risk=risk)
 
 
 def _validate_secrets(

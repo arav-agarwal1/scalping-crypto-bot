@@ -33,7 +33,7 @@ _MAX_HEADLINES_BUFFER = 200
 _RSS_POLL_INTERVAL_SECONDS = 90
 _REDDIT_POLL_INTERVAL_SECONDS = 120
 _COINGECKO_POLL_INTERVAL_SECONDS = 300
-_SENTIMENT_BATCH_SIZE = 10
+_SENTIMENT_BATCH_SIZE = 5
 _NEWS_HEALTH_TIMEOUT_SECONDS = 600
 
 _CLAUDE_SENTIMENT_SYSTEM_PROMPT = (
@@ -41,11 +41,32 @@ _CLAUDE_SENTIMENT_SYSTEM_PROMPT = (
     "of objects with fields: \"headline\" (string, echoed back), \"sentiment\" (one of: "
     "\"very_negative\", \"negative\", \"neutral\", \"positive\", \"very_positive\"), \"impact\" "
     "(one of: \"low\", \"medium\", \"high\"), \"affected_symbols\" (array of ticker symbols "
-    "mentioned, like [\"BTC\", \"ETH\"]). High impact means the news could move price more than "
-    "1% in the next hour. Examples of high impact: exchange hacks, SEC enforcement actions, "
-    "ETF approvals/rejections, major protocol failures, Fed rate decisions affecting risk assets. "
+    "mentioned, like [\"BTC\", \"ETH\", \"SOL\"]). "
+    "IMPACT CALIBRATION: Most crypto headlines are LOW impact. "
+    "Reserve 'high' ONLY for: exchange hacks, SEC enforcement actions, ETF approvals/rejections, "
+    "major protocol exploits, network outages, and Fed rate decisions. "
+    "Reserve 'medium' for: notable price movements (>5%), large institutional moves, regulatory "
+    "announcements without enforcement. "
+    "Default to 'low' for: price commentary, analyst opinions, partnership announcements, "
+    "minor updates, opinion pieces, market summaries. When in doubt, use 'low'. "
+    "affected_symbols MUST be [] for general market news or news not specific to a named coin. "
+    "Only list a symbol if the headline explicitly names that coin or project. "
     "Return ONLY the JSON array, no other text, no markdown fences."
 )
+
+# Maps base currency to all names Claude might return for it in affected_symbols.
+_COIN_ALIASES: dict = {
+    "BTC": ["BTC", "Bitcoin"],
+    "ETH": ["ETH", "Ethereum", "Ether"],
+    "SOL": ["SOL", "Solana"],
+    "XRP": ["XRP", "Ripple"],
+    "DOGE": ["DOGE", "Dogecoin"],
+    "ADA": ["ADA", "Cardano"],
+    "AVAX": ["AVAX", "Avalanche"],
+    "MATIC": ["MATIC", "Polygon"],
+    "DOT": ["DOT", "Polkadot"],
+    "LINK": ["LINK", "Chainlink"],
+}
 
 _REDDIT_USER_AGENT = "crypto-scalper-bot/1.0"
 
@@ -105,9 +126,11 @@ class NewsFeed:
             Float in [-1.0, 1.0]. Returns 0.0 if no relevant scored headlines.
         """
         base_currency = symbol.split("-")[0]
+        aliases = _COIN_ALIASES.get(base_currency, [base_currency])
         cutoff_time = time.time() - lookback_minutes * 60.0
         total_weighted_score = 0.0
         total_weight = 0.0
+        headlines_considered = 0
 
         for url_hash, scored in self._scored_headlines.items():
             timestamp = scored.get("timestamp", 0.0)
@@ -115,10 +138,13 @@ class NewsFeed:
                 continue
 
             affected_symbols = scored.get("affected_symbols", [])
-            is_relevant = base_currency in affected_symbols
+            if not affected_symbols:
+                continue
+            is_relevant = any(alias in affected_symbols for alias in aliases)
             if not is_relevant:
                 continue
 
+            headlines_considered = headlines_considered + 1
             sentiment_label = scored.get("sentiment", "neutral")
             impact_label = scored.get("impact", "low")
             score = _SENTIMENT_SCORE_MAP.get(sentiment_label, 0.0)
@@ -127,21 +153,33 @@ class NewsFeed:
             total_weight = total_weight + weight
 
         if total_weight == 0.0:
-            return 0.0
+            final_score = 0.0
+        else:
+            final_score = float(total_weighted_score / total_weight)
 
-        return float(total_weighted_score / total_weight)
+        logger.debug(
+            "SENTIMENT: symbol=%s headlines_considered=%d raw_score=%.3f threshold=-0.300",
+            symbol,
+            headlines_considered,
+            final_score,
+        )
+        return final_score
 
     def has_high_impact_news(self, symbol: str, lookback_minutes: int = 5) -> bool:
-        """Check if any high-impact news affecting this symbol appeared recently.
+        """Check if any high-impact news specific to this symbol appeared recently.
+
+        General crypto news (empty affected_symbols) is never treated as high-impact
+        for a specific symbol — only headlines that explicitly name the coin trigger this.
 
         Args:
             symbol: Trading pair.
             lookback_minutes: Window to search.
 
         Returns:
-            True if any high-impact headline was scored in the window.
+            True if any high-impact headline naming this coin was scored in the window.
         """
         base_currency = symbol.split("-")[0]
+        aliases = _COIN_ALIASES.get(base_currency, [base_currency])
         cutoff_time = time.time() - lookback_minutes * 60.0
 
         for url_hash, scored in self._scored_headlines.items():
@@ -150,12 +188,22 @@ class NewsFeed:
                 continue
 
             affected_symbols = scored.get("affected_symbols", [])
-            is_relevant = base_currency in affected_symbols
+            if not affected_symbols:
+                continue
+            is_relevant = any(alias in affected_symbols for alias in aliases)
             if not is_relevant:
                 continue
 
             is_high_impact = scored.get("impact", "low") == "high"
             if is_high_impact:
+                age_minutes = (time.time() - timestamp) / 60.0
+                logger.info(
+                    "HIGH_IMPACT_NEWS: '%s' source=%s tagged_symbols=%s age_minutes=%.1f",
+                    scored.get("headline", ""),
+                    scored.get("source", "unknown"),
+                    affected_symbols,
+                    age_minutes,
+                )
                 return True
 
         return False
@@ -371,6 +419,15 @@ class NewsFeed:
                         }
             except Exception as exc:
                 logger.error("Claude sentiment scoring error: %s", exc)
+                for headline_data in batch:
+                    url_hash = headline_data["url_hash"]
+                    self._scored_headlines[url_hash] = {
+                        "headline": headline_data["headline"],
+                        "sentiment": "neutral",
+                        "impact": "low",
+                        "affected_symbols": [],
+                        "timestamp": headline_data.get("timestamp", time.time()),
+                    }
 
     async def _call_claude_sentiment(self, headlines: List[str]) -> List[Dict]:
         """Send headlines to Claude and return parsed sentiment results.
@@ -380,17 +437,58 @@ class NewsFeed:
 
         Returns:
             List of scored dicts with headline, sentiment, impact, affected_symbols.
+
+        Raises:
+            ValueError: If the response contains no parseable JSON array.
         """
         user_message = json.dumps(headlines)
         response = self._anthropic_client.messages.create(
             model="claude-sonnet-4-6",
-            max_tokens=1000,
+            max_tokens=4000,
             temperature=0,
             system=_CLAUDE_SENTIMENT_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_message}],
         )
-        response_text = response.content[0].text
-        parsed = json.loads(response_text)
+        raw_text = response.content[0].text.strip()
+
+        # Strip markdown fences if present
+        text = raw_text
+        if text.startswith("```"):
+            lines = text.split("\n")
+            end_fence_present = lines[-1].strip().startswith("```")
+            if end_fence_present:
+                text = "\n".join(lines[1:-1])
+            else:
+                text = "\n".join(lines[1:])
+            text = text.strip()
+
+        # Extract the JSON array, ignoring any preamble or trailing commentary
+        start = text.find("[")
+        end = text.rfind("]")
+        if start == -1 or end == -1:
+            logger.error(
+                "Claude sentiment: no JSON array in response: %s", raw_text[:500]
+            )
+            raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
+
+        json_text = text[start : end + 1]
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError as exc:
+            logger.error(
+                "Claude sentiment: JSON parse failed (%s). Raw response: %s",
+                exc,
+                raw_text[:500],
+            )
+            raise
+        if len(parsed) < len(headlines):
+            logger.warning(
+                "Claude sentiment: response has %d items for %d headlines — "
+                "possible truncation (max_tokens=%d)",
+                len(parsed),
+                len(headlines),
+                4000,
+            )
         return parsed
 
     def _add_headlines(self, new_headlines: List[Dict]) -> None:

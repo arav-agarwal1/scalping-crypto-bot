@@ -26,7 +26,23 @@ CREATE TABLE IF NOT EXISTS trades (
     exit_reason TEXT,
     fees_paid REAL,
     pnl REAL,
-    signal_reasons TEXT
+    signal_reasons TEXT,
+    strategy TEXT DEFAULT 'scalping',
+    grid_level INTEGER,
+    paired_order_id TEXT
+);
+"""
+
+CREATE_GRID_CALIBRATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS grid_calibrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    computed_at TIMESTAMP,
+    lower_bound REAL,
+    upper_bound REAL,
+    mid_price REAL,
+    levels INTEGER,
+    spacing_pct REAL
 );
 """
 
@@ -74,15 +90,36 @@ class Ledger:
         return conn
 
     def _initialize_schema(self) -> None:
-        """Create tables and indexes if they do not already exist."""
+        """Create tables, indexes, and run column-level migrations."""
         conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute(CREATE_TRADES_TABLE)
         cursor.execute(CREATE_DAILY_EQUITY_TABLE)
+        cursor.execute(CREATE_GRID_CALIBRATIONS_TABLE)
         cursor.execute(CREATE_INDEX_MODE)
         cursor.execute(CREATE_INDEX_ENTRY_TIME)
+        self._migrate_trades_columns(cursor)
         conn.commit()
         conn.close()
+
+    def _migrate_trades_columns(self, cursor: "sqlite3.Cursor") -> None:
+        """Add new columns to trades if they do not already exist (ALTER TABLE).
+
+        SQLite does not support IF NOT EXISTS on ALTER TABLE, so we check
+        PRAGMA table_info first.
+
+        Args:
+            cursor: Open database cursor.
+        """
+        cursor.execute("PRAGMA table_info(trades)")
+        existing_columns = {row[1] for row in cursor.fetchall()}
+
+        if "strategy" not in existing_columns:
+            cursor.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'scalping'")
+        if "grid_level" not in existing_columns:
+            cursor.execute("ALTER TABLE trades ADD COLUMN grid_level INTEGER")
+        if "paired_order_id" not in existing_columns:
+            cursor.execute("ALTER TABLE trades ADD COLUMN paired_order_id TEXT")
 
     def insert_trade_open(
         self,
@@ -95,6 +132,9 @@ class Ledger:
         tp_price: float,
         sl_price: float,
         signal_reasons: Dict,
+        strategy: str = "scalping",
+        grid_level: Optional[int] = None,
+        paired_order_id: Optional[str] = None,
     ) -> int:
         """Record a new trade intent before sending the order.
 
@@ -105,9 +145,12 @@ class Ledger:
             entry_price: Intended entry limit price.
             entry_order_id: Order ID returned by the exchange.
             size: Position size in base currency.
-            tp_price: Take-profit price.
-            sl_price: Stop-loss price.
+            tp_price: Take-profit price (0.0 for DCA — no TP).
+            sl_price: Stop-loss price (0.0 for DCA/grid — no hard SL).
             signal_reasons: Dict of condition name to bool from signals.py.
+            strategy: One of 'scalping', 'dca', 'grid'.
+            grid_level: Grid level index if strategy == 'grid'.
+            paired_order_id: Paired order ID for grid round-trip tracking.
 
         Returns:
             The auto-incremented row id.
@@ -118,9 +161,10 @@ class Ledger:
         cursor.execute(
             """
             INSERT INTO trades
-                (symbol, mode, entry_time, entry_price, entry_order_id, size, tp_price, sl_price, signal_reasons)
+                (symbol, mode, entry_time, entry_price, entry_order_id, size,
+                 tp_price, sl_price, signal_reasons, strategy, grid_level, paired_order_id)
             VALUES
-                (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 symbol,
@@ -132,6 +176,9 @@ class Ledger:
                 tp_price,
                 sl_price,
                 signal_reasons_json,
+                strategy,
+                grid_level,
+                paired_order_id,
             ),
         )
         trade_id = cursor.lastrowid
@@ -305,6 +352,177 @@ class Ledger:
             ORDER BY entry_time
             """,
             (mode,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            result.append(dict(row))
+        return result
+
+    def get_trades_by_strategy(self, strategy: str, mode: Optional[str] = None) -> List[Dict]:
+        """Retrieve all trades for a specific sub-strategy.
+
+        Args:
+            strategy: One of 'scalping', 'dca', 'grid'.
+            mode: If provided, filter to this mode.
+
+        Returns:
+            List of trade dicts.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        if mode is not None:
+            cursor.execute(
+                "SELECT * FROM trades WHERE strategy = ? AND mode = ? ORDER BY entry_time",
+                (strategy, mode),
+            )
+        else:
+            cursor.execute(
+                "SELECT * FROM trades WHERE strategy = ? ORDER BY entry_time",
+                (strategy,),
+            )
+        rows = cursor.fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            result.append(dict(row))
+        return result
+
+    def get_trades_by_symbol(self, symbol: str, mode: Optional[str] = None) -> List[Dict]:
+        """Retrieve all trades for a specific symbol.
+
+        Args:
+            symbol: Trading pair, e.g. 'SOL-USD'.
+            mode: If provided, filter to this mode.
+
+        Returns:
+            List of trade dicts ordered by entry_time.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        if mode is not None:
+            cursor.execute(
+                "SELECT * FROM trades WHERE symbol = ? AND mode = ? ORDER BY entry_time",
+                (symbol, mode),
+            )
+        else:
+            cursor.execute(
+                "SELECT * FROM trades WHERE symbol = ? ORDER BY entry_time",
+                (symbol,),
+            )
+        rows = cursor.fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def get_grid_cycles_by_symbol(self, symbol: str) -> List[Dict]:
+        """Retrieve completed grid round trips (filled buy + sell) for a symbol.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            List of closed grid trade dicts (pnl is not None).
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM trades
+            WHERE symbol = ? AND strategy = 'grid' AND pnl IS NOT NULL
+            ORDER BY entry_time
+            """,
+            (symbol,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def get_open_positions_by_symbol(self, symbol: str) -> List[Dict]:
+        """Retrieve open (unfilled exit) grid positions for a symbol.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            List of open trade dicts for the given symbol.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM trades
+            WHERE symbol = ? AND exit_time IS NULL
+            ORDER BY entry_time
+            """,
+            (symbol,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def insert_grid_calibration(
+        self,
+        symbol: str,
+        computed_at: datetime,
+        lower_bound: float,
+        upper_bound: float,
+        mid_price: float,
+        levels: int,
+        spacing_pct: float,
+    ) -> int:
+        """Record a grid calibration event.
+
+        Args:
+            symbol: Trading pair.
+            computed_at: UTC time of calibration.
+            lower_bound: BB lower bound used as grid floor.
+            upper_bound: BB upper bound used as grid ceiling.
+            mid_price: 20-day mean close price.
+            levels: Number of grid levels.
+            spacing_pct: Spacing between levels as a fraction.
+
+        Returns:
+            The auto-incremented row id.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO grid_calibrations
+                (symbol, computed_at, lower_bound, upper_bound, mid_price, levels, spacing_pct)
+            VALUES
+                (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                symbol,
+                computed_at.isoformat(),
+                lower_bound,
+                upper_bound,
+                mid_price,
+                levels,
+                spacing_pct,
+            ),
+        )
+        cal_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return cal_id
+
+    def get_grid_calibrations(self, symbol: str) -> List[Dict]:
+        """Retrieve all grid calibration records for a symbol.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            List of calibration dicts ordered by computed_at ascending.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM grid_calibrations WHERE symbol = ? ORDER BY computed_at",
+            (symbol,),
         )
         rows = cursor.fetchall()
         conn.close()

@@ -2,6 +2,7 @@
 
 import logging
 from typing import Dict
+from typing import List
 from typing import Optional
 
 import aiohttp
@@ -146,6 +147,125 @@ class Notifier:
             title="ERROR — URGENT",
             description=error_msg,
             color=0xE74C3C,
+        )
+
+    async def notify_info(self, message: str) -> None:
+        """Send a blue informational embed for status updates.
+
+        Args:
+            message: Human-readable status message.
+        """
+        await self._post_embed(
+            title="INFO",
+            description=message,
+            color=0x3498DB,
+        )
+
+    async def notify_grid_setup(
+        self,
+        symbol: str,
+        lower: float,
+        upper: float,
+        current_price: float,
+        buys_placed: int,
+    ) -> None:
+        """Send a green embed summarising a completed grid initialisation.
+
+        Args:
+            symbol: Trading pair for the grid.
+            lower: Lower Bollinger Band bound used as the grid floor.
+            upper: Upper Bollinger Band bound used as the grid ceiling.
+            current_price: Market price at calibration time.
+            buys_placed: Number of limit buy orders successfully placed.
+        """
+        description = (
+            f"**Symbol:** {symbol}\n"
+            f"**BB Range:** {lower:.4f} – {upper:.4f}\n"
+            f"**Current Price:** {current_price:.4f}\n"
+            f"**Buy Orders Placed:** {buys_placed}"
+        )
+        await self._post_embed(
+            title=f"GRID INITIALISED — {symbol}",
+            description=description,
+            color=0x2ECC71,
+        )
+
+    async def notify_grid_multi_start(self, symbol_summaries: List[Dict]) -> None:
+        """Send a single summary embed when the multi-symbol grid bot starts.
+
+        Args:
+            symbol_summaries: List of dicts with keys symbol, allocation_pct,
+                equity, active_buys, and optionally lower/upper.
+        """
+        lines = []
+        for entry in symbol_summaries:
+            symbol = entry.get("symbol", "?")
+            alloc_pct = entry.get("allocation_pct", 0.0) * 100.0
+            equity = entry.get("equity", 0.0)
+            buys = entry.get("active_buys", 0)
+            lower = entry.get("lower")
+            upper = entry.get("upper")
+            if lower is not None and upper is not None:
+                range_str = f"{lower:.2f}–{upper:.2f}"
+            else:
+                range_str = "calibrating…"
+            lines.append(
+                f"**{symbol}** {alloc_pct:.0f}% (${equity:,.0f}) | "
+                f"range {range_str} | buys {buys}"
+            )
+        description = "\n".join(lines)
+        await self._post_embed(
+            title="GRID STARTED — multi-symbol",
+            description=description,
+            color=0x2ECC71,
+        )
+
+    async def notify_grid_buy_fill(
+        self,
+        symbol: str,
+        level: int,
+        price: float,
+        size: float,
+    ) -> None:
+        """Send a blue embed when a grid buy order fills.
+
+        Args:
+            symbol: Trading pair.
+            level: Grid level index.
+            price: Fill price.
+            size: Fill size in base currency.
+        """
+        description = (
+            f"**Level:** {level}\n"
+            f"**Price:** {price:.4f}\n"
+            f"**Size:** {size:.8f}"
+        )
+        await self._post_embed(
+            title=f"BUY FILLED — {symbol} @ ${price:.2f}",
+            description=description,
+            color=0x3498DB,
+        )
+
+    async def notify_grid_cycle_complete(
+        self,
+        symbol: str,
+        level: int,
+        net_pnl: float,
+    ) -> None:
+        """Send a green/red embed when a grid buy+sell cycle completes.
+
+        Args:
+            symbol: Trading pair.
+            level: Grid level index.
+            net_pnl: Net profit/loss after fees.
+        """
+        pnl_sign = "+" if net_pnl >= 0.0 else ""
+        color = 0x2ECC71 if net_pnl >= 0.0 else 0xE74C3C
+        description = f"**Level:** {level}\n**Net PnL:** {pnl_sign}{net_pnl:.4f}"
+        await self._post_embed(
+            title=f"CYCLE COMPLETE — {symbol} {pnl_sign}${net_pnl:.2f}",
+            description=description,
+            color=color,
         )
 
     async def notify_daily_summary(self, summary_date: str, metrics: Dict) -> None:

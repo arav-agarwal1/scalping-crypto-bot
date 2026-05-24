@@ -1,159 +1,165 @@
-"""Entry and exit signal logic for the scalping strategy."""
+"""Signal coordinator for DCA + Grid strategy.
+
+Legacy scalping signals are preserved in src/legacy/scalping_signals.py and
+re-exported here so existing callers do not need to change their import path.
+"""
 
 import logging
+import time
+from datetime import datetime
+from datetime import timezone
 from typing import Dict
+from typing import Optional
 from typing import Tuple
 
-import pandas as pd
-
-from src.config import Config
-from src.indicators import ema
-from src.indicators import orderbook_imbalance
-from src.indicators import rsi
-from src.indicators import volume_zscore
+from src.legacy.scalping_signals import should_enter_long  # noqa: F401 — re-export for backcompat
+from src.legacy.scalping_signals import should_exit_early  # noqa: F401 — re-export for backcompat
 
 logger = logging.getLogger(__name__)
 
+# Number of seconds considered "recently cleared" for sentiment resume logic.
+_SECONDS_PER_HOUR = 3600
 
-def should_enter_long(symbol: str, data_feed, news_feed, config: Config = None) -> Tuple[bool, Dict]:
-    """Decide whether to open a long position on this symbol.
 
-    All eight conditions must be True for an entry signal. Each condition is
-    evaluated as a separate boolean variable so the reasons dict is complete
-    even when the overall signal is False.
+def should_dca_buy(
+    symbol: str,
+    news_feed,
+    last_pause_time: Optional[datetime],
+    pause_threshold: float = -0.3,
+    lookback_minutes: int = 60,
+    resume_after_clear_hours: int = 4,
+) -> Tuple[bool, str]:
+    """Decide whether the DCA strategy should execute a scheduled buy.
+
+    A buy is skipped if:
+    - Sentiment score < pause_threshold.
+    - High-impact news is present within the lookback window.
+
+    A previously paused buy resumes automatically after resume_after_clear_hours
+    of consecutive cleared sentiment (tracked by the caller via last_pause_time).
 
     Args:
         symbol: Trading pair, e.g. 'BTC-USD'.
-        data_feed: DataFeed instance with get_candles, get_orderbook, get_latest_price.
-        news_feed: NewsFeed instance with get_sentiment_score, has_high_impact_news,
-                   is_trending, is_healthy.
+        news_feed: NewsFeed instance.
+        last_pause_time: UTC datetime of the last sentiment-triggered pause, or None.
+        pause_threshold: Sentiment score below which DCA is paused (default -0.3).
+        lookback_minutes: Window passed to news_feed for sentiment scoring.
+        resume_after_clear_hours: Hours of clear sentiment required before resuming.
 
     Returns:
-        (entry_signal, reasons): tuple of (bool, dict of condition -> bool).
+        (should_buy, reason): True means proceed, False means skip with reason string.
     """
-    ema_short = config.ema_short_period if config is not None else 9
-    ema_long = config.ema_long_period if config is not None else 21
-    _rsi_period = config.rsi_period if config is not None else 14
-    _vol_period = config.volume_zscore_period if config is not None else 20
-    _ob_threshold = config.orderbook_imbalance_threshold if config is not None else 0.55
-    _ob_depth = config.orderbook_depth if config is not None else 5
+    sentiment_score = news_feed.get_sentiment_score(symbol, lookback_minutes=lookback_minutes)
+    sentiment_is_bearish = sentiment_score < pause_threshold
+    if sentiment_is_bearish:
+        reason = (
+            f"DCA paused — bearish sentiment: score={sentiment_score:.3f} "
+            f"threshold={pause_threshold}"
+        )
+        return False, reason
 
-    candles = data_feed.get_candles(symbol)
-    not_enough_candles = len(candles) < ema_long + 1
-    if not_enough_candles:
-        logger.warning("Not enough candles for %s to evaluate signals", symbol)
-        empty_reasons = {
-            "price_above_short_ema": False,
-            "short_above_long_ema": False,
-            "rsi_in_range": False,
-            "volume_strong": False,
-            "sentiment_not_negative": False,
-            "no_high_impact_news": False,
-            "not_trending": False,
-            "book_favors_buyers": False,
-            "news_healthy": False,
-        }
-        return False, empty_reasons
+    high_impact_present = news_feed.has_high_impact_news(symbol, lookback_minutes=lookback_minutes)
+    if high_impact_present:
+        return False, "DCA paused — high-impact news"
 
-    prices = candles["close"]
-    volumes = candles["volume"]
-    orderbook = data_feed.get_orderbook(symbol)
+    if last_pause_time is not None:
+        now_utc = datetime.now(tz=timezone.utc)
+        seconds_since_pause = (now_utc - last_pause_time).total_seconds()
+        hours_since_pause = seconds_since_pause / _SECONDS_PER_HOUR
+        still_within_cooldown = hours_since_pause < resume_after_clear_hours
+        if still_within_cooldown:
+            reason = (
+                f"DCA still resuming — {hours_since_pause:.1f}h since last pause, "
+                f"need {resume_after_clear_hours}h clear"
+            )
+            return False, reason
 
-    latest_price = prices.iloc[-1]
-    ema_short_series = ema(prices, ema_short)
-    ema_long_series = ema(prices, ema_long)
-    ema_short_value = ema_short_series.iloc[-1]
-    ema_long_value = ema_long_series.iloc[-1]
-
-    price_above_short_ema = latest_price > ema_short_value
-    short_above_long_ema = ema_short_value > ema_long_value
-
-    rsi_series = rsi(prices, _rsi_period)
-    rsi_value = rsi_series.iloc[-1]
-    rsi_in_range = rsi_value >= 40.0 and rsi_value <= 65.0
-
-    volume_z = volume_zscore(volumes, _vol_period)
-    volume_strong = volume_z > 1.0
-
-    sentiment_score = news_feed.get_sentiment_score(symbol, lookback_minutes=15)
-    sentiment_not_negative = sentiment_score >= 0.0
-
-    high_impact_present = news_feed.has_high_impact_news(symbol, lookback_minutes=5)
-    no_high_impact_news = not high_impact_present
-
-    trending = news_feed.is_trending(symbol)
-    not_trending = not trending
-
-    imbalance = orderbook_imbalance(orderbook["bids"], orderbook["asks"], depth=_ob_depth)
-    book_favors_buyers = imbalance > _ob_threshold
-
-    news_healthy = news_feed.is_healthy()
-
-    all_conditions_met = (
-        price_above_short_ema
-        and short_above_long_ema
-        and rsi_in_range
-        and volume_strong
-        and sentiment_not_negative
-        and no_high_impact_news
-        and not_trending
-        and book_favors_buyers
-        and news_healthy
-    )
-
-    reasons = {
-        "price_above_short_ema": bool(price_above_short_ema),
-        "short_above_long_ema": bool(short_above_long_ema),
-        "rsi_in_range": bool(rsi_in_range),
-        "volume_strong": bool(volume_strong),
-        "sentiment_not_negative": bool(sentiment_not_negative),
-        "no_high_impact_news": bool(no_high_impact_news),
-        "not_trending": bool(not_trending),
-        "book_favors_buyers": bool(book_favors_buyers),
-        "news_healthy": bool(news_healthy),
-    }
-
-    return bool(all_conditions_met), reasons
+    return True, "sentiment clear — DCA buy approved"
 
 
-def should_exit_early(position: Dict, current_price: float, data_feed, news_feed, config: Config = None) -> Tuple[bool, str]:
-    """Decide whether to exit a position early before TP or SL is hit.
+def should_grid_buy(
+    symbol: str,
+    news_feed,
+    last_pause_time: Optional[datetime],
+    pause_threshold: float = -0.3,
+    lookback_minutes: int = 60,
+    resume_after_clear_hours: int = 4,
+) -> Tuple[bool, str]:
+    """Decide whether the Grid strategy should place a new BUY order.
 
-    Triggers an early exit if:
-    - High-impact news appears while the position is open.
-    - The short EMA crosses below the long EMA (trend reversal).
+    Sell orders are never gated — only new buys (accumulation) are paused on
+    bad sentiment.  This creates asymmetric protection: bad news stops
+    accumulation but lets distribution (sells) continue.
 
     Args:
-        position: Dict with 'symbol', 'entry_price', and other trade fields.
-        current_price: Current live price.
-        data_feed: DataFeed instance.
+        symbol: Trading pair, e.g. 'ETH-USD'.
         news_feed: NewsFeed instance.
+        last_pause_time: UTC datetime of the last sentiment-triggered pause, or None.
+        pause_threshold: Sentiment score threshold (default -0.3).
+        lookback_minutes: Sentiment lookback window in minutes.
+        resume_after_clear_hours: Hours of clear sentiment needed to resume.
 
     Returns:
-        (should_exit, reason_string): bool and human-readable reason.
+        (should_buy, reason): True means place the buy, False means skip with reason.
     """
-    symbol = position["symbol"]
+    sentiment_score = news_feed.get_sentiment_score(symbol, lookback_minutes=lookback_minutes)
+    sentiment_is_bearish = sentiment_score < pause_threshold
+    if sentiment_is_bearish:
+        reason = (
+            f"Grid buy paused — bearish sentiment: score={sentiment_score:.3f} "
+            f"threshold={pause_threshold}"
+        )
+        return False, reason
 
-    high_impact_appeared = news_feed.has_high_impact_news(symbol, lookback_minutes=5)
-    if high_impact_appeared:
-        return True, "high_impact_news_appeared"
+    high_impact_present = news_feed.has_high_impact_news(symbol, lookback_minutes=lookback_minutes)
+    if high_impact_present:
+        return False, "Grid buy paused — high-impact news"
 
-    _ema_short = config.ema_short_period if config is not None else 9
-    _ema_long = config.ema_long_period if config is not None else 21
+    if last_pause_time is not None:
+        now_utc = datetime.now(tz=timezone.utc)
+        seconds_since_pause = (now_utc - last_pause_time).total_seconds()
+        hours_since_pause = seconds_since_pause / _SECONDS_PER_HOUR
+        still_within_cooldown = hours_since_pause < resume_after_clear_hours
+        if still_within_cooldown:
+            reason = (
+                f"Grid buy still resuming — {hours_since_pause:.1f}h since last pause, "
+                f"need {resume_after_clear_hours}h clear"
+            )
+            return False, reason
 
-    candles = data_feed.get_candles(symbol)
-    not_enough_candles = len(candles) < _ema_long + 1
-    if not_enough_candles:
-        return False, "insufficient_data"
+    return True, "sentiment clear — grid buy approved"
 
-    prices = candles["close"]
-    ema_short_series = ema(prices, _ema_short)
-    ema_long_series = ema(prices, _ema_long)
-    ema_short_value = float(ema_short_series.iloc[-1])
-    ema_long_value = float(ema_long_series.iloc[-1])
 
-    trend_reversed = ema_short_value < ema_long_value
-    if trend_reversed:
-        return True, "trend_reversal_ema_crossover"
+def should_halt_all(
+    equity: float,
+    peak_equity: float,
+    drawdown_halt_pct: float = 0.20,
+) -> Tuple[bool, str]:
+    """Check whether the total drawdown circuit breaker should halt all new buys.
 
-    return False, "no_exit_trigger"
+    If cumulative unrealized + realized equity is more than drawdown_halt_pct
+    below the all-time peak, all new buy orders (DCA and grid) are halted.
+    Sell orders continue.
+
+    Args:
+        equity: Current total equity (cash + position values).
+        peak_equity: All-time peak equity recorded since the session started.
+        drawdown_halt_pct: Fraction below peak that triggers the halt (default 0.20).
+
+    Returns:
+        (should_halt, reason): True means halt all new buys.
+    """
+    if peak_equity <= 0.0:
+        return False, "no peak equity recorded yet"
+
+    drawdown_from_peak = (peak_equity - equity) / peak_equity
+    breaker_tripped = drawdown_from_peak >= drawdown_halt_pct
+    if breaker_tripped:
+        reason = (
+            f"Total drawdown halt: equity={equity:.2f} peak={peak_equity:.2f} "
+            f"drawdown={drawdown_from_peak * 100:.1f}% "
+            f">= threshold={drawdown_halt_pct * 100:.1f}%"
+        )
+        return True, reason
+
+    return False, f"drawdown {drawdown_from_peak * 100:.1f}% within limit"

@@ -1,7 +1,10 @@
-"""Tests for src/graduation.py."""
+"""Tests for src/graduation.py — DCA+Grid graduation criteria.
 
-import os
-import tempfile
+The original scalping criteria (win rate, Sharpe, trade count, profit factor)
+were replaced when graduation.py was rewritten for the DCA+Grid strategy.
+These tests verify the updated criteria.
+"""
+
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -20,113 +23,118 @@ def _make_ledger(tmp_path) -> Ledger:
     return Ledger(db_path)
 
 
-def _insert_paper_trades(ledger: Ledger, trades_data: List[Dict]) -> None:
-    """Insert a list of paper trades into the ledger."""
-    for trade in trades_data:
-        trade_id = ledger.insert_trade_open(
-            symbol=trade.get("symbol", "BTC-USD"),
+def _base_time() -> datetime:
+    return datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+
+def _insert_dca_trades(ledger: Ledger, count: int, days_span: int = 35) -> None:
+    """Insert `count` DCA buy entries spread across `days_span` days."""
+    base = _base_time()
+    for i in range(count):
+        seconds_offset = int(i * days_span * 86400 / max(count, 1))
+        entry_time = base + timedelta(seconds=seconds_offset)
+        ledger.insert_trade_open(
+            symbol="BTC-USD",
             mode="paper",
-            entry_time=trade["entry_time"],
-            entry_price=trade.get("entry_price", 50000.0),
-            entry_order_id=trade.get("entry_order_id", "PAPER-test"),
-            size=trade.get("size", 0.01),
-            tp_price=trade.get("tp_price", 50200.0),
-            sl_price=trade.get("sl_price", 49875.0),
+            entry_time=entry_time,
+            entry_price=50000.0,
+            entry_order_id=f"DCA-{i}",
+            size=0.0005,
+            tp_price=0.0,
+            sl_price=0.0,
             signal_reasons={},
+            strategy="dca",
+        )
+
+
+def _insert_grid_cycles(
+    ledger: Ledger,
+    count: int,
+    days_span: int = 35,
+    pnl_per_cycle: float = 0.5,
+) -> None:
+    """Insert `count` completed grid round trips (buy + sell both filled)."""
+    base = _base_time()
+    for i in range(count):
+        seconds_offset = int(i * days_span * 86400 / max(count, 1))
+        entry_time = base + timedelta(seconds=seconds_offset)
+        trade_id = ledger.insert_trade_open(
+            symbol="ETH-USD",
+            mode="paper",
+            entry_time=entry_time,
+            entry_price=2000.0,
+            entry_order_id=f"GRID-{i}",
+            size=0.1,
+            tp_price=0.0,
+            sl_price=0.0,
+            signal_reasons={},
+            strategy="grid",
+            grid_level=i % 10,
         )
         ledger.update_trade_close(
             trade_id=trade_id,
-            exit_time=trade["exit_time"],
-            exit_price=trade.get("exit_price", 50100.0),
-            exit_reason=trade.get("exit_reason", "tp"),
-            fees_paid=trade.get("fees_paid", 0.5),
-            pnl=trade["pnl"],
+            exit_time=entry_time + timedelta(hours=1),
+            exit_price=2030.0,
+            exit_reason="grid_sell",
+            fees_paid=0.1,
+            pnl=pnl_per_cycle,
         )
-
-
-def _build_graduated_trades(count: int = 100, start_days_ago: int = 31) -> List[Dict]:
-    """Build a list of trades that pass all graduation criteria.
-
-    Uses mostly small consistent winners with occasional tiny losses to keep
-    max_drawdown well below 5% while satisfying all other thresholds.
-    """
-    trades = []
-    base_time = datetime.now(timezone.utc) - timedelta(days=start_days_ago)
-    for i in range(count):
-        offset_hours = i * (start_days_ago * 24.0 / count)
-        entry_time = base_time + timedelta(hours=offset_hours)
-        exit_time = entry_time + timedelta(minutes=5)
-        # 80% winners at +5, 20% losers at -1 → win_rate=0.8, PF=20, tiny drawdown
-        if i % 5 == 4:
-            pnl = -1.0
-        else:
-            pnl = 5.0
-        trades.append({
-            "entry_time": entry_time,
-            "exit_time": exit_time,
-            "pnl": pnl,
-        })
-    return trades
 
 
 class TestGraduationEmptyLedger:
     """Tests for graduation checks against an empty ledger."""
 
     def test_empty_ledger_not_graduated(self, tmp_path):
-        """An empty ledger should not be graduated, and all criteria should fail."""
+        """An empty ledger should never graduate."""
         ledger = _make_ledger(tmp_path)
         is_graduated, report = check_graduation_metrics(ledger)
         assert is_graduated is False
 
     def test_empty_ledger_all_criteria_fail(self, tmp_path):
-        """Each individual criterion should be marked as not passed for an empty ledger."""
+        """Each trackable criterion should be marked failed on an empty ledger."""
         ledger = _make_ledger(tmp_path)
-        is_graduated, report = check_graduation_metrics(ledger)
+        _, report = check_graduation_metrics(ledger)
         criteria = report["criteria"]
         assert criteria["days_elapsed"]["passed"] is False
-        assert criteria["trade_count"]["passed"] is False
-        assert criteria["sharpe_ratio"]["passed"] is False
-        assert criteria["win_rate"]["passed"] is False
-        assert criteria["profit_factor"]["passed"] is False
+        assert criteria["grid_cycles"]["passed"] is False
+        assert criteria["dca_buys"]["passed"] is False
 
 
 class TestGraduationBarely:
     """Tests for trades that just barely meet or miss graduation thresholds."""
 
     def test_barely_meeting_all_criteria_graduates(self, tmp_path):
-        """Trades that barely satisfy every criterion should produce is_graduated=True."""
+        """Exactly meeting every criterion should produce is_graduated=True."""
         ledger = _make_ledger(tmp_path)
-        trades = _build_graduated_trades(count=100, start_days_ago=31)
-        _insert_paper_trades(ledger, trades)
+        _insert_dca_trades(ledger, count=100, days_span=35)
+        _insert_grid_cycles(ledger, count=50, days_span=35, pnl_per_cycle=0.5)
         is_graduated, report = check_graduation_metrics(ledger)
         assert is_graduated is True, f"Expected graduation, report={report}"
 
     def test_only_99_trades_fails_count(self, tmp_path):
-        """Exactly 99 completed trades should fail the trade count criterion."""
+        """Exactly 99 DCA buys should fail the dca_buys criterion."""
         ledger = _make_ledger(tmp_path)
-        trades = _build_graduated_trades(count=99, start_days_ago=31)
-        _insert_paper_trades(ledger, trades)
+        _insert_dca_trades(ledger, count=99, days_span=35)
+        _insert_grid_cycles(ledger, count=50, days_span=35, pnl_per_cycle=0.5)
         is_graduated, report = check_graduation_metrics(ledger)
-        count_criterion = report["criteria"]["trade_count"]
-        assert count_criterion["passed"] is False, "Expected trade_count to fail with 99 trades"
+        assert report["criteria"]["dca_buys"]["passed"] is False
         assert is_graduated is False
 
     def test_only_29_days_fails_days_elapsed(self, tmp_path):
         """Trades spanning only 29 days should fail the days_elapsed criterion."""
         ledger = _make_ledger(tmp_path)
-        trades = _build_graduated_trades(count=100, start_days_ago=29)
-        _insert_paper_trades(ledger, trades)
+        _insert_dca_trades(ledger, count=100, days_span=29)
+        _insert_grid_cycles(ledger, count=50, days_span=29, pnl_per_cycle=0.5)
         is_graduated, report = check_graduation_metrics(ledger)
-        days_criterion = report["criteria"]["days_elapsed"]
-        assert days_criterion["passed"] is False, "Expected days_elapsed to fail with only 29 days"
+        assert report["criteria"]["days_elapsed"]["passed"] is False
         assert is_graduated is False
 
     def test_report_contains_current_values(self, tmp_path):
-        """The report dict should include the actual metric values, not just pass/fail."""
+        """Every criterion in the report must include current_value and threshold."""
         ledger = _make_ledger(tmp_path)
-        trades = _build_graduated_trades(count=100, start_days_ago=31)
-        _insert_paper_trades(ledger, trades)
-        is_graduated, report = check_graduation_metrics(ledger)
+        _insert_dca_trades(ledger, count=100, days_span=35)
+        _insert_grid_cycles(ledger, count=50, days_span=35)
+        _, report = check_graduation_metrics(ledger)
         for criterion_name, criterion_data in report["criteria"].items():
             assert "current_value" in criterion_data, f"Missing current_value for {criterion_name}"
             assert "threshold" in criterion_data, f"Missing threshold for {criterion_name}"
