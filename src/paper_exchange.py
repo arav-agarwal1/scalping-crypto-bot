@@ -1,0 +1,469 @@
+"""Simulated exchange using real live prices. No real orders are sent."""
+
+import logging
+import uuid
+from typing import Dict
+from typing import List
+from typing import Optional
+from typing import Tuple
+
+import pandas as pd
+
+from src.config import Config
+
+logger = logging.getLogger(__name__)
+
+_SIMULATED_SLIPPAGE_FACTOR = 0.998
+
+
+class PaperExchange:
+    """Simulates order fills against live market data without placing real orders.
+
+    Maintains internal balances and open orders. On every price tick from
+    data_feed, pending orders are checked for fill eligibility.
+    """
+
+    def __init__(self, config: Config) -> None:
+        """Initialize paper exchange with starting balances from config.
+
+        Args:
+            config: Bot configuration.
+        """
+        self.config = config
+        self.balance: Dict[str, float] = {"USD": config.paper_starting_equity}
+        self.open_orders: Dict[str, Dict] = {}
+        self._trade_fills: Dict[str, Dict] = {}
+
+    def get_balance(self, currency: str) -> float:
+        """Return available balance for the given currency.
+
+        Args:
+            currency: Currency code, e.g. 'USD' or 'BTC'.
+
+        Returns:
+            Available balance as a float, or 0.0 if currency not held.
+        """
+        return float(self.balance.get(currency, 0.0))
+
+    def get_orderbook(self, symbol: str, depth: int = 10) -> Dict:
+        """Return a mock order book. In paper mode this is populated by data_feed.
+
+        Args:
+            symbol: Trading pair, e.g. 'BTC-USD'.
+            depth: Number of levels per side to return.
+
+        Returns:
+            Dict with 'bids' and 'asks' lists of (price, size) tuples.
+        """
+        current_price = self._get_current_price(symbol)
+        bids = []
+        asks = []
+        for i in range(depth):
+            bid_price = current_price * (1.0 - (i + 1) * 0.0001)
+            ask_price = current_price * (1.0 + (i + 1) * 0.0001)
+            bids.append((bid_price, 1.0))
+            asks.append((ask_price, 1.0))
+        return {"bids": bids, "asks": asks}
+
+    def get_recent_candles(
+        self, symbol: str, granularity_seconds: int, limit: int
+    ) -> pd.DataFrame:
+        """Return recent candles. In paper mode this delegates to data_feed.
+
+        This method is a placeholder — the actual data_feed provides candles
+        in live and paper modes. Returns an empty DataFrame if no data is set.
+
+        Args:
+            symbol: Trading pair.
+            granularity_seconds: Candle duration in seconds.
+            limit: Number of candles to return.
+
+        Returns:
+            DataFrame with columns: time, open, high, low, close, volume.
+        """
+        empty_df = pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
+        return empty_df
+
+    def place_limit_buy(self, symbol: str, base_size: float, limit_price: float) -> str:
+        """Record a pending limit buy order.
+
+        The order fills when the live bid crosses the limit price on a tick update.
+        Maker fee is applied on fill.
+
+        Args:
+            symbol: Trading pair, e.g. 'BTC-USD'.
+            base_size: Quantity to buy in base currency.
+            limit_price: Maximum price to pay.
+
+        Returns:
+            Simulated order ID string prefixed with 'PAPER-'.
+        """
+        order_id = "PAPER-" + str(uuid.uuid4())
+        order = {
+            "order_id": order_id,
+            "symbol": symbol,
+            "side": "buy",
+            "type": "limit",
+            "base_size": base_size,
+            "limit_price": limit_price,
+            "status": "open",
+            "filled_size": 0.0,
+            "average_filled_price": 0.0,
+            "fee": 0.0,
+        }
+        self.open_orders[order_id] = order
+        logger.info(
+            "Paper limit buy placed: %s %s @ %.4f (order_id=%s)",
+            base_size,
+            symbol,
+            limit_price,
+            order_id,
+        )
+        return order_id
+
+    def place_limit_sell(self, symbol: str, base_size: float, limit_price: float) -> str:
+        """Record a pending limit sell order.
+
+        The order fills when the live ask falls to the limit price on a tick update.
+        Maker fee is applied on fill.
+
+        Args:
+            symbol: Trading pair.
+            base_size: Quantity to sell in base currency.
+            limit_price: Minimum price to accept.
+
+        Returns:
+            Simulated order ID string prefixed with 'PAPER-'.
+        """
+        order_id = "PAPER-" + str(uuid.uuid4())
+        order = {
+            "order_id": order_id,
+            "symbol": symbol,
+            "side": "sell",
+            "type": "limit",
+            "base_size": base_size,
+            "limit_price": limit_price,
+            "status": "open",
+            "filled_size": 0.0,
+            "average_filled_price": 0.0,
+            "fee": 0.0,
+        }
+        self.open_orders[order_id] = order
+        logger.info(
+            "Paper limit sell placed: %s %s @ %.4f (order_id=%s)",
+            base_size,
+            symbol,
+            limit_price,
+            order_id,
+        )
+        return order_id
+
+    def place_stop_limit_sell(
+        self,
+        symbol: str,
+        base_size: float,
+        stop_price: float,
+        limit_price: float,
+    ) -> str:
+        """Record a pending stop-limit sell order.
+
+        When the live price drops to stop_price, the order converts to a limit
+        sell at limit_price. If the price gaps through limit_price, fill at the
+        worse of (limit_price * 0.998) and current_price to simulate slippage.
+        Taker fee is applied on fill.
+
+        Args:
+            symbol: Trading pair.
+            base_size: Quantity to sell.
+            stop_price: Price at which the stop triggers.
+            limit_price: Limit price after stop triggers.
+
+        Returns:
+            Simulated order ID string prefixed with 'PAPER-'.
+        """
+        order_id = "PAPER-" + str(uuid.uuid4())
+        order = {
+            "order_id": order_id,
+            "symbol": symbol,
+            "side": "sell",
+            "type": "stop_limit",
+            "base_size": base_size,
+            "stop_price": stop_price,
+            "limit_price": limit_price,
+            "stop_triggered": False,
+            "status": "open",
+            "filled_size": 0.0,
+            "average_filled_price": 0.0,
+            "fee": 0.0,
+        }
+        self.open_orders[order_id] = order
+        logger.info(
+            "Paper stop-limit sell placed: %s %s stop=%.4f limit=%.4f (order_id=%s)",
+            base_size,
+            symbol,
+            stop_price,
+            limit_price,
+            order_id,
+        )
+        return order_id
+
+    def cancel_order(self, order_id: str) -> bool:
+        """Cancel a pending order.
+
+        Args:
+            order_id: The order ID to cancel.
+
+        Returns:
+            True if the order was found and cancelled, False otherwise.
+        """
+        order_exists = order_id in self.open_orders
+        if not order_exists:
+            logger.warning("Cannot cancel order %s — not found in open_orders", order_id)
+            return False
+        self.open_orders[order_id]["status"] = "cancelled"
+        del self.open_orders[order_id]
+        return True
+
+    def get_order(self, order_id: str) -> Dict:
+        """Return order status dict for a given order ID.
+
+        Checks open orders first, then filled orders.
+
+        Args:
+            order_id: The order ID to look up.
+
+        Returns:
+            Dict with status, filled_size, average_filled_price, fee.
+
+        Raises:
+            KeyError: If the order ID is not found.
+        """
+        order_in_open = order_id in self.open_orders
+        if order_in_open:
+            order = self.open_orders[order_id]
+            return {
+                "status": order["status"],
+                "filled_size": order["filled_size"],
+                "average_filled_price": order["average_filled_price"],
+                "fee": order["fee"],
+            }
+
+        order_in_fills = order_id in self._trade_fills
+        if order_in_fills:
+            return self._trade_fills[order_id]
+
+        raise KeyError(f"Order {order_id} not found")
+
+    def process_tick(self, symbol: str, latest_price: float) -> List[str]:
+        """Check all pending orders against the latest price and fill eligible ones.
+
+        This should be called on every price tick from data_feed.
+
+        Args:
+            symbol: The trading pair that produced this tick.
+            latest_price: The latest trade price.
+
+        Returns:
+            List of order IDs that were filled this tick.
+        """
+        filled_order_ids = []
+        orders_to_process = list(self.open_orders.keys())
+
+        for order_id in orders_to_process:
+            order_exists = order_id in self.open_orders
+            if not order_exists:
+                continue
+
+            order = self.open_orders[order_id]
+            is_same_symbol = order["symbol"] == symbol
+            if not is_same_symbol:
+                continue
+
+            order_type = order["type"]
+            if order_type == "limit" and order["side"] == "buy":
+                was_filled = self._try_fill_limit_buy(order_id, order, latest_price)
+                if was_filled:
+                    filled_order_ids.append(order_id)
+
+            elif order_type == "limit" and order["side"] == "sell":
+                was_filled = self._try_fill_limit_sell(order_id, order, latest_price)
+                if was_filled:
+                    filled_order_ids.append(order_id)
+
+            elif order_type == "stop_limit":
+                was_filled = self._try_fill_stop_limit(order_id, order, latest_price)
+                if was_filled:
+                    filled_order_ids.append(order_id)
+
+        return filled_order_ids
+
+    def _try_fill_limit_buy(
+        self, order_id: str, order: Dict, latest_price: float
+    ) -> bool:
+        """Fill a limit buy if the price has crossed the limit.
+
+        Args:
+            order_id: ID of the order.
+            order: Order dict.
+            latest_price: Current market price.
+
+        Returns:
+            True if the order was filled.
+        """
+        price_at_or_below_limit = latest_price <= order["limit_price"]
+        if not price_at_or_below_limit:
+            return False
+
+        fill_price = order["limit_price"]
+        base_size = order["base_size"]
+        cost = fill_price * base_size
+        fee = cost * self.config.paper_maker_fee_pct
+        total_cost = cost + fee
+
+        base_currency = order["symbol"].split("-")[0]
+        self.balance["USD"] = self.balance.get("USD", 0.0) - total_cost
+        self.balance[base_currency] = self.balance.get(base_currency, 0.0) + base_size
+
+        order["status"] = "filled"
+        order["filled_size"] = base_size
+        order["average_filled_price"] = fill_price
+        order["fee"] = fee
+
+        self._trade_fills[order_id] = {
+            "status": "filled",
+            "filled_size": base_size,
+            "average_filled_price": fill_price,
+            "fee": fee,
+        }
+        del self.open_orders[order_id]
+
+        logger.info(
+            "Paper limit buy FILLED: %s @ %.4f fee=%.4f",
+            order["symbol"],
+            fill_price,
+            fee,
+        )
+        return True
+
+    def _try_fill_limit_sell(
+        self, order_id: str, order: Dict, latest_price: float
+    ) -> bool:
+        """Fill a limit sell if the price has crossed the limit.
+
+        Args:
+            order_id: ID of the order.
+            order: Order dict.
+            latest_price: Current market price.
+
+        Returns:
+            True if the order was filled.
+        """
+        price_at_or_above_limit = latest_price >= order["limit_price"]
+        if not price_at_or_above_limit:
+            return False
+
+        fill_price = order["limit_price"]
+        base_size = order["base_size"]
+        proceeds = fill_price * base_size
+        fee = proceeds * self.config.paper_maker_fee_pct
+        net_proceeds = proceeds - fee
+
+        base_currency = order["symbol"].split("-")[0]
+        self.balance["USD"] = self.balance.get("USD", 0.0) + net_proceeds
+        current_base = self.balance.get(base_currency, 0.0)
+        self.balance[base_currency] = current_base - base_size
+
+        order["status"] = "filled"
+        order["filled_size"] = base_size
+        order["average_filled_price"] = fill_price
+        order["fee"] = fee
+
+        self._trade_fills[order_id] = {
+            "status": "filled",
+            "filled_size": base_size,
+            "average_filled_price": fill_price,
+            "fee": fee,
+        }
+        del self.open_orders[order_id]
+
+        logger.info(
+            "Paper limit sell FILLED: %s @ %.4f fee=%.4f",
+            order["symbol"],
+            fill_price,
+            fee,
+        )
+        return True
+
+    def _try_fill_stop_limit(
+        self, order_id: str, order: Dict, latest_price: float
+    ) -> bool:
+        """Trigger and fill a stop-limit sell when stop_price is breached.
+
+        If the price gaps through limit_price, apply slippage.
+
+        Args:
+            order_id: ID of the order.
+            order: Order dict.
+            latest_price: Current market price.
+
+        Returns:
+            True if the order was filled this tick.
+        """
+        stop_not_triggered_yet = not order["stop_triggered"]
+        if stop_not_triggered_yet:
+            price_hit_stop = latest_price <= order["stop_price"]
+            if not price_hit_stop:
+                return False
+            order["stop_triggered"] = True
+
+        limit_price = order["limit_price"]
+        gapped_through_limit = latest_price < limit_price
+        if gapped_through_limit:
+            slippage_price = limit_price * _SIMULATED_SLIPPAGE_FACTOR
+            fill_price = min(slippage_price, latest_price)
+        else:
+            fill_price = limit_price
+
+        base_size = order["base_size"]
+        proceeds = fill_price * base_size
+        fee = proceeds * self.config.paper_taker_fee_pct
+        net_proceeds = proceeds - fee
+
+        base_currency = order["symbol"].split("-")[0]
+        self.balance["USD"] = self.balance.get("USD", 0.0) + net_proceeds
+        current_base = self.balance.get(base_currency, 0.0)
+        self.balance[base_currency] = current_base - base_size
+
+        order["status"] = "filled"
+        order["filled_size"] = base_size
+        order["average_filled_price"] = fill_price
+        order["fee"] = fee
+
+        self._trade_fills[order_id] = {
+            "status": "filled",
+            "filled_size": base_size,
+            "average_filled_price": fill_price,
+            "fee": fee,
+        }
+        del self.open_orders[order_id]
+
+        logger.info(
+            "Paper stop-limit sell FILLED: %s @ %.4f fee=%.4f",
+            order["symbol"],
+            fill_price,
+            fee,
+        )
+        return True
+
+    def _get_current_price(self, symbol: str) -> float:
+        """Return a placeholder price for order book generation.
+
+        In practice the data_feed provides the actual current price.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            A default price of 50000.0.
+        """
+        return 50000.0

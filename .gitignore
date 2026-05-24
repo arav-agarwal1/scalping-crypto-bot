@@ -1,0 +1,16 @@
+.env
+*.db
+logs/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.claude/
+key
+sk-ant-*
+data/

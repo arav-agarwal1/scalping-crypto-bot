@@ -1,0 +1,45 @@
+# Strategy parameters (non-secret, safe to commit)
+
+symbols:
+  - BTC-USD
+  - ETH-USD
+
+# Risk parameters
+risk_per_trade: 0.005          # 0.5% of equity per trade
+take_profit_pct: 0.015         # 1.5% take-profit
+stop_loss_pct: 0.005           # 0.5% stop-loss
+trailing_activation_pct: 0.008 # Activate trailing stop at +0.8%
+daily_loss_circuit_breaker: 0.02  # Halt if daily loss exceeds 2%
+max_trades_per_day: 20
+cooldown_after_loss_minutes: 15
+
+# Paper trading parameters
+paper_starting_equity: 10000.0
+paper_maker_fee_pct: 0.004    # 0.4% maker fee
+paper_taker_fee_pct: 0.006    # 0.6% taker fee
+
+# News feed sources
+rss_feeds:
+  - https://www.coindesk.com/arc/outboundfeeds/rss/
+  - https://www.theblock.co/rss.xml
+  - https://decrypt.co/feed
+  - https://cointelegraph.com/rss
+
+reddit_subreddits:
+  - CryptoCurrency
+  - Bitcoin
+  - ethereum
+
+# Indicator parameters
+ema_short_period: 21
+ema_long_period: 55
+rsi_period: 14
+rsi_lower: 40.0
+rsi_upper: 65.0
+volume_zscore_period: 20
+volume_zscore_threshold: 1.0
+orderbook_imbalance_threshold: 0.55
+orderbook_depth: 5
+
+# Candle granularity for backtest and paper/live seeding
+candle_granularity_seconds: 300
