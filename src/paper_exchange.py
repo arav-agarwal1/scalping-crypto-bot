@@ -479,15 +479,41 @@ class PaperExchange:
     def get_latest_price(self, symbol: str) -> float:
         """Return the most recently received price for a symbol.
 
-        Updated by process_tick.  Falls back to 50000.0 if no tick has arrived yet.
+        Returns the cached WebSocket tick price if available.  If no tick has
+        arrived yet, fetches the latest 1-minute candle close via REST and caches
+        it.  Raises RuntimeError if both sources fail — callers must not assume a
+        fallback price exists.
 
         Args:
             symbol: Trading pair.
 
         Returns:
             Latest known price as float.
+
+        Raises:
+            RuntimeError: If neither the WebSocket cache nor REST can supply a price.
         """
-        return float(self._current_prices.get(symbol, 50000.0))
+        cached = self._current_prices.get(symbol)
+        if cached is not None:
+            return float(cached)
+
+        try:
+            candles = self._coinbase.get_recent_candles(symbol, granularity_seconds=60, limit=5)
+            if len(candles) > 0:
+                price = float(candles.iloc[-1]["close"])
+                self._current_prices[symbol] = price
+                logger.info(
+                    "get_latest_price: %s — no WebSocket tick yet, fetched %.4f via REST",
+                    symbol,
+                    price,
+                )
+                return price
+        except Exception as exc:
+            logger.error("get_latest_price: REST fallback failed for %s: %s", symbol, exc)
+
+        raise RuntimeError(
+            f"No price available for {symbol} — WebSocket cache empty and REST fallback failed"
+        )
 
     def market_buy(self, symbol: str, dollar_amount: float) -> tuple:
         """Execute a simulated market buy at the current price.
@@ -503,8 +529,6 @@ class PaperExchange:
             Tuple of (fill_price, base_bought, fee).
         """
         fill_price = self.get_latest_price(symbol)
-        if fill_price <= 0.0:
-            fill_price = 50000.0
 
         fee = dollar_amount * self.config.paper_taker_fee_pct
         total_cost = dollar_amount + fee
@@ -531,6 +555,6 @@ class PaperExchange:
             symbol: Trading pair.
 
         Returns:
-            Current known price or 50000.0 default.
+            Current known price from WebSocket cache or REST fallback.
         """
         return self.get_latest_price(symbol)

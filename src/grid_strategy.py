@@ -201,6 +201,29 @@ class GridStrategy:
             is_initial_setup: When True, bypass the sentiment gate.
         """
         state = self.grids[symbol]
+
+        band_width = upper - lower
+        if band_width > 0.0:
+            outside_high = current_price > upper + 5.0 * band_width
+            outside_low = current_price < lower - 5.0 * band_width
+            if outside_high or outside_low:
+                logger.error(
+                    "Grid setup aborted — %s: current_price=%.4f is >5x band-width "
+                    "outside calibrated range [%.4f, %.4f] (band_width=%.4f). "
+                    "Possible stale or wrong price.",
+                    symbol,
+                    current_price,
+                    lower,
+                    upper,
+                    band_width,
+                )
+                await self.notifier.notify_error(
+                    f"Grid setup aborted — {symbol}: price {current_price:.4f} is "
+                    f"outside range [{lower:.4f}, {upper:.4f}] by >5x band width. "
+                    "Check price feed. No orders placed."
+                )
+                return
+
         levels = self.grid_config.levels
         spacing = self.grid_config.spacing_pct
         symbol_equity = state.allocation_pct * self.config.paper_starting_equity
@@ -465,12 +488,20 @@ class GridStrategy:
         new_range = self.range_calibrator.compute_range(symbol)
 
         recent_candles = self.exchange.get_recent_candles(
-            symbol, granularity_seconds=60, limit=1
+            symbol, granularity_seconds=60, limit=5
         )
-        if len(recent_candles) > 0:
-            current_price = float(recent_candles.iloc[-1]["close"])
-        else:
-            current_price = self.exchange.get_latest_price(symbol)
+        if len(recent_candles) == 0:
+            logger.error(
+                "Grid setup skipped — %s: REST candle fetch returned no data. "
+                "Will retry at next recalibration.",
+                symbol,
+            )
+            await self.notifier.notify_error(
+                f"Grid setup skipped — {symbol}: REST price fetch returned no data. "
+                "Will retry at next recalibration."
+            )
+            return
+        current_price = float(recent_candles.iloc[-1]["close"])
 
         old_range = state.current_range
         if old_range is not None:
