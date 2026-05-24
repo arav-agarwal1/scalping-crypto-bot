@@ -72,6 +72,20 @@ class PaperExchange:
             asks.append((ask_price, 1.0))
         return {"bids": bids, "asks": asks}
 
+    def get_ticker_price(self, symbol: str) -> float:
+        """Return the current mid-market price via the live Coinbase bid/ask endpoint.
+
+        Delegates to CoinbaseExchange.get_ticker_price — never returns stale or empty
+        results unlike the candle endpoint which can return nothing for low-volume windows.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            Mid-price as float.
+        """
+        return self._coinbase.get_ticker_price(symbol)
+
     def get_recent_candles(
         self, symbol: str, granularity_seconds: int, limit: int
     ) -> pd.DataFrame:
@@ -464,11 +478,11 @@ class PaperExchange:
         """Background REST polling loop — detects fills without WebSocket.
 
         Every 3 seconds: for each symbol that has at least one open order,
-        fetches the latest 1-minute candle close via REST and calls
-        process_tick() to check whether any limit or stop orders should fill.
+        fetches the current bid/ask mid-price via the ticker endpoint (not candles —
+        candles can return empty for low-volume windows) and calls process_tick().
 
-        Logs a FILL_CHECK line on every iteration and a starred *** FILL line
-        for every order that fills so fills are easily grep-able.
+        Retries once after 1 second if the ticker fetch fails before logging a WARNING.
+        Logs FILL_CHECK on every cycle and *** FILL *** on every order that fills.
         """
         try:
             while True:
@@ -477,21 +491,21 @@ class PaperExchange:
                     order["symbol"] for order in list(self.open_orders.values())
                 )
                 for symbol in symbols_with_orders:
-                    try:
-                        candles = self._coinbase.get_recent_candles(
-                            symbol, granularity_seconds=60, limit=1
-                        )
-                        if len(candles) == 0:
-                            logger.warning(
-                                "FILL_CHECK symbol=%s — REST returned no candles", symbol
-                            )
-                            continue
-                        price = float(candles.iloc[-1]["close"])
-                    except Exception as exc:
+                    price: Optional[float] = None
+                    last_exc: Optional[Exception] = None
+                    for attempt in range(2):
+                        try:
+                            price = self.get_ticker_price(symbol)
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if attempt == 0:
+                                await asyncio.sleep(1.0)
+                    if price is None:
                         logger.warning(
-                            "FILL_CHECK symbol=%s — REST price fetch failed: %s",
+                            "FILL_CHECK symbol=%s — ticker fetch failed after retry: %s",
                             symbol,
-                            exc,
+                            last_exc,
                         )
                         continue
 

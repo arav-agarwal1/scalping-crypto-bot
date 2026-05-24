@@ -305,13 +305,12 @@ class GridStrategy:
                     "size": base_size,
                     "symbol": symbol,
                 }
-                logger.debug(
-                    "Level %d: %s BUY PLACED order_id=%s size=%.8f price=%.4f",
-                    i,
+                logger.info(
+                    "GRID_LEVEL symbol=%s side=buy level=%d price=%.4f size=%.8f",
                     symbol,
-                    order_id,
-                    base_size,
+                    i,
                     level_price,
+                    base_size,
                 )
             else:
                 logger.debug(

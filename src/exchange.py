@@ -79,6 +79,36 @@ class CoinbaseExchange:
                 asks.append((float(ask_entry.price), float(ask_entry.size)))
         return {"bids": bids, "asks": asks}
 
+    def get_ticker_price(self, symbol: str) -> float:
+        """Return the current mid-market price for a symbol via the bid/ask endpoint.
+
+        Faster and more reliable than candles — there are always resting orders even
+        when no trades have occurred in the last candle window.
+
+        Args:
+            symbol: Trading pair, e.g. 'AVAX-USD'.
+
+        Returns:
+            Mid-price as (best_bid + best_ask) / 2.  Falls back to whichever side
+            is available if the book is one-sided.
+
+        Raises:
+            RuntimeError: If the API returns no price levels at all.
+        """
+        response = self._call_with_retry(
+            lambda: self._client.get_best_bid_ask(product_ids=[symbol])
+        )
+        for book in response.pricebooks:
+            best_bid = float(book.bids[0].price) if book.bids else None
+            best_ask = float(book.asks[0].price) if book.asks else None
+            if best_bid is not None and best_ask is not None:
+                return (best_bid + best_ask) / 2.0
+            if best_bid is not None:
+                return best_bid
+            if best_ask is not None:
+                return best_ask
+        raise RuntimeError(f"get_ticker_price: no bid/ask data returned for {symbol}")
+
     def get_recent_candles(
         self, symbol: str, granularity_seconds: int, limit: int
     ) -> pd.DataFrame:
