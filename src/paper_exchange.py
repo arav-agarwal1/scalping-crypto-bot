@@ -1,10 +1,12 @@
 """Simulated exchange using real live prices. No real orders are sent."""
 
+import asyncio
 import logging
 import uuid
 from typing import Dict
 from typing import List
 from typing import Optional
+from typing import Set
 from typing import Tuple
 
 import pandas as pd
@@ -352,18 +354,12 @@ class PaperExchange:
 
         self._trade_fills[order_id] = {
             "status": "filled",
+            "side": "buy",
             "filled_size": base_size,
             "average_filled_price": fill_price,
             "fee": fee,
         }
         del self.open_orders[order_id]
-
-        logger.info(
-            "Paper limit buy FILLED: %s @ %.4f fee=%.4f",
-            order["symbol"],
-            fill_price,
-            fee,
-        )
         return True
 
     def _try_fill_limit_sell(
@@ -401,18 +397,12 @@ class PaperExchange:
 
         self._trade_fills[order_id] = {
             "status": "filled",
+            "side": "sell",
             "filled_size": base_size,
             "average_filled_price": fill_price,
             "fee": fee,
         }
         del self.open_orders[order_id]
-
-        logger.info(
-            "Paper limit sell FILLED: %s @ %.4f fee=%.4f",
-            order["symbol"],
-            fill_price,
-            fee,
-        )
         return True
 
     def _try_fill_stop_limit(
@@ -462,19 +452,74 @@ class PaperExchange:
 
         self._trade_fills[order_id] = {
             "status": "filled",
+            "side": "sell",
             "filled_size": base_size,
             "average_filled_price": fill_price,
             "fee": fee,
         }
         del self.open_orders[order_id]
-
-        logger.info(
-            "Paper stop-limit sell FILLED: %s @ %.4f fee=%.4f",
-            order["symbol"],
-            fill_price,
-            fee,
-        )
         return True
+
+    async def _fill_check_loop(self) -> None:
+        """Background REST polling loop — detects fills without WebSocket.
+
+        Every 3 seconds: for each symbol that has at least one open order,
+        fetches the latest 1-minute candle close via REST and calls
+        process_tick() to check whether any limit or stop orders should fill.
+
+        Logs a FILL_CHECK line on every iteration and a starred *** FILL line
+        for every order that fills so fills are easily grep-able.
+        """
+        try:
+            while True:
+                await asyncio.sleep(3.0)
+                symbols_with_orders: Set[str] = set(
+                    order["symbol"] for order in list(self.open_orders.values())
+                )
+                for symbol in symbols_with_orders:
+                    try:
+                        candles = self._coinbase.get_recent_candles(
+                            symbol, granularity_seconds=60, limit=1
+                        )
+                        if len(candles) == 0:
+                            logger.warning(
+                                "FILL_CHECK symbol=%s — REST returned no candles", symbol
+                            )
+                            continue
+                        price = float(candles.iloc[-1]["close"])
+                    except Exception as exc:
+                        logger.warning(
+                            "FILL_CHECK symbol=%s — REST price fetch failed: %s",
+                            symbol,
+                            exc,
+                        )
+                        continue
+
+                    open_before = sum(
+                        1 for o in self.open_orders.values() if o["symbol"] == symbol
+                    )
+                    filled_ids = self.process_tick(symbol, price)
+
+                    logger.info(
+                        "FILL_CHECK symbol=%s price=%.4f open_orders=%d filled=%d",
+                        symbol,
+                        price,
+                        open_before,
+                        len(filled_ids),
+                    )
+                    for fid in filled_ids:
+                        fill = self._trade_fills.get(fid, {})
+                        logger.info(
+                            "*** FILL: %s %s size=%.8f @ %.4f order_id=%s ***",
+                            symbol,
+                            fill.get("side", "?"),
+                            fill.get("filled_size", 0.0),
+                            fill.get("average_filled_price", 0.0),
+                            fid,
+                        )
+        except asyncio.CancelledError:
+            logger.info("PaperExchange fill checker cancelled cleanly")
+            raise
 
     def get_latest_price(self, symbol: str) -> float:
         """Return the most recently received price for a symbol.

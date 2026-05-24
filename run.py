@@ -287,6 +287,9 @@ async def run_dca_grid_loop(config, ledger: Ledger) -> None:
                 f"{config.strategy.grid.spacing_pct * 100:.1f}% spacing[/dim]"
             )
 
+    if isinstance(exchange, PaperExchange):
+        strategy_coroutines.append(exchange._fill_check_loop())
+
     if len(strategy_coroutines) == 0:
         console.print("[yellow]No strategies enabled in config — nothing to run.[/yellow]")
         await news_feed.stop()

@@ -42,10 +42,24 @@ class DataFeed:
         self._ws_client: Optional[WSClient] = None
         self._running = False
 
-        for symbol in config.symbols:
+        for symbol in self._all_symbols():
             self._prices[symbol] = 0.0
             self._candles[symbol] = deque(maxlen=_CANDLE_BUFFER_SIZE)
             self._orderbooks[symbol] = {"bids": {}, "asks": {}}
+
+    def _all_symbols(self) -> List[str]:
+        """Return the full list of symbols to subscribe to.
+
+        In dca_grid mode, uses the grid symbol list so all 4 symbols receive
+        WebSocket ticks.  Otherwise falls back to config.symbols.
+        """
+        if (
+            self.config.strategy.mode == "dca_grid"
+            and self.config.strategy.grid.enabled
+            and self.config.strategy.grid.symbols
+        ):
+            return [s.symbol for s in self.config.strategy.grid.symbols]
+        return list(self.config.symbols)
 
     def get_latest_price(self, symbol: str) -> float:
         """Return the most recent trade price for a symbol.
@@ -128,7 +142,6 @@ class DataFeed:
 
     async def _connect_and_run(self) -> None:
         """Create a WebSocket client, subscribe, and process messages until error."""
-        symbols = self.config.symbols
         use_auth = bool(self.config.coinbase_api_key_name and self.config.coinbase_private_key)
 
         if use_auth:
@@ -146,6 +159,7 @@ class DataFeed:
                 on_close=self._handle_close,
             )
 
+        symbols = self._all_symbols()
         logger.info("DataFeed connecting to Coinbase WebSocket for symbols: %s", symbols)
         self._ws_client.open()
         self._ws_client.subscribe(product_ids=symbols, channels=["ticker", "level2", "candles"])
@@ -196,7 +210,9 @@ class DataFeed:
                 symbol = ticker.get("product_id", "")
                 price_str = ticker.get("price", "0")
                 if symbol and price_str:
-                    self._prices[symbol] = float(price_str)
+                    price = float(price_str)
+                    self._prices[symbol] = price
+                    logger.info("WS_TICK: %s price=%.4f", symbol, price)
 
     def _handle_level2_events(self, events: List[Dict]) -> None:
         """Update order book state from level2 channel events.
