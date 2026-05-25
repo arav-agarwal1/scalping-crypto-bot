@@ -30,6 +30,7 @@ from src.signals import should_grid_buy
 logger = logging.getLogger(__name__)
 
 _ORDER_POLL_INTERVAL_SECONDS = 2.0
+_CALIBRATION_PRICE_BACKOFFS = [2.0, 5.0, 10.0]
 
 
 class SingleGridState:
@@ -480,27 +481,66 @@ class GridStrategy:
     async def recalibrate(self, symbol: str) -> None:
         """Recompute the BB grid range for one symbol and replace buy orders.
 
+        Uses the ticker (bid/ask) endpoint for the current price — the same path
+        as the FILL_CHECK loop, which is more reliable than the candle endpoint
+        for low-volume windows.  Falls back to the last cached price from FILL_CHECK
+        if all ticker retries fail.  Records each attempt in grid_health.
+
         Args:
             symbol: The trading pair to recalibrate.
         """
         state = self.grids[symbol]
         new_range = self.range_calibrator.compute_range(symbol)
 
-        recent_candles = self.exchange.get_recent_candles(
-            symbol, granularity_seconds=60, limit=5
+        current_price: Optional[float] = None
+        last_exc: Optional[Exception] = None
+        used_fallback = False
+
+        for attempt in range(len(_CALIBRATION_PRICE_BACKOFFS) + 1):
+            if attempt > 0:
+                wait = _CALIBRATION_PRICE_BACKOFFS[attempt - 1]
+                logger.warning(
+                    "Calibration price fetch attempt %d failed for %s, retrying in %.0fs: %s",
+                    attempt,
+                    symbol,
+                    wait,
+                    last_exc,
+                )
+                await asyncio.sleep(wait)
+            try:
+                current_price = self.exchange.get_ticker_price(symbol)
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if current_price is None:
+            try:
+                current_price = self.exchange.get_latest_price(symbol)
+                used_fallback = True
+                logger.warning(
+                    "CALIBRATION_FALLBACK symbol=%s used_cached_price=%.4f age_source=FILL_CHECK",
+                    symbol,
+                    current_price,
+                )
+            except Exception as fallback_exc:
+                logger.error(
+                    "Grid setup skipped — %s: ticker failed after %d retries and no cached "
+                    "price available: %s",
+                    symbol,
+                    len(_CALIBRATION_PRICE_BACKOFFS),
+                    fallback_exc,
+                )
+                self.ledger.record_grid_health(symbol=symbol, success=False)
+                await self.notifier.notify_calibration_failure(
+                    symbol,
+                    f"REST price fetch failed after {len(_CALIBRATION_PRICE_BACKOFFS)} retries "
+                    f"and no cached price — {fallback_exc}",
+                )
+                return
+
+        self.ledger.record_grid_health(
+            symbol=symbol, success=True, used_fallback=used_fallback
         )
-        if len(recent_candles) == 0:
-            logger.error(
-                "Grid setup skipped — %s: REST candle fetch returned no data. "
-                "Will retry at next recalibration.",
-                symbol,
-            )
-            await self.notifier.notify_error(
-                f"Grid setup skipped — {symbol}: REST price fetch returned no data. "
-                "Will retry at next recalibration."
-            )
-            return
-        current_price = float(recent_candles.iloc[-1]["close"])
 
         old_range = state.current_range
         if old_range is not None:

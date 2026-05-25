@@ -4,6 +4,8 @@ import json
 import sqlite3
 from datetime import date
 from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from pathlib import Path
 from typing import Dict
 from typing import List
@@ -57,12 +59,26 @@ CREATE TABLE IF NOT EXISTS daily_equity (
 );
 """
 
+CREATE_GRID_HEALTH_TABLE = """
+CREATE TABLE IF NOT EXISTS grid_health (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    recorded_at TIMESTAMP NOT NULL,
+    success INTEGER NOT NULL,
+    used_fallback INTEGER NOT NULL DEFAULT 0
+);
+"""
+
 CREATE_INDEX_MODE = """
 CREATE INDEX IF NOT EXISTS idx_trades_mode ON trades(mode);
 """
 
 CREATE_INDEX_ENTRY_TIME = """
 CREATE INDEX IF NOT EXISTS idx_trades_entry_time ON trades(entry_time);
+"""
+
+CREATE_INDEX_GRID_HEALTH = """
+CREATE INDEX IF NOT EXISTS idx_grid_health_symbol_time ON grid_health(symbol, recorded_at);
 """
 
 
@@ -96,8 +112,10 @@ class Ledger:
         cursor.execute(CREATE_TRADES_TABLE)
         cursor.execute(CREATE_DAILY_EQUITY_TABLE)
         cursor.execute(CREATE_GRID_CALIBRATIONS_TABLE)
+        cursor.execute(CREATE_GRID_HEALTH_TABLE)
         cursor.execute(CREATE_INDEX_MODE)
         cursor.execute(CREATE_INDEX_ENTRY_TIME)
+        cursor.execute(CREATE_INDEX_GRID_HEALTH)
         self._migrate_trades_columns(cursor)
         conn.commit()
         conn.close()
@@ -530,3 +548,87 @@ class Ledger:
         for row in rows:
             result.append(dict(row))
         return result
+
+    def record_grid_health(
+        self,
+        symbol: str,
+        success: bool,
+        used_fallback: bool = False,
+    ) -> int:
+        """Record a calibration attempt outcome for a symbol.
+
+        Args:
+            symbol: Trading pair.
+            success: True if calibration succeeded (price obtained and grid set up).
+            used_fallback: True if the cached price from the FILL_CHECK loop was used.
+
+        Returns:
+            The auto-incremented row id.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO grid_health (symbol, recorded_at, success, used_fallback)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                symbol,
+                datetime.now(tz=timezone.utc).isoformat(),
+                1 if success else 0,
+                1 if used_fallback else 0,
+            ),
+        )
+        row_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return row_id
+
+    def get_calibration_success_rate(
+        self, symbol: str, days: int = 30
+    ) -> Optional[float]:
+        """Return the calibration success rate for a symbol over the last N days.
+
+        Args:
+            symbol: Trading pair.
+            days: Look-back window in days.
+
+        Returns:
+            Success rate as a float in [0.0, 1.0], or None if no records exist.
+        """
+        since = (datetime.now(tz=timezone.utc) - timedelta(days=days)).isoformat()
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT COUNT(*) as total, SUM(success) as successes
+            FROM grid_health
+            WHERE symbol = ? AND recorded_at >= ?
+            """,
+            (symbol, since),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if row is None or row["total"] == 0:
+            return None
+        return float(row["successes"]) / float(row["total"])
+
+    def get_calibration_symbols_with_data(self, days: int = 30) -> List[str]:
+        """Return symbols that have grid_health records within the last N days.
+
+        Args:
+            days: Look-back window in days.
+
+        Returns:
+            List of distinct symbol strings.
+        """
+        since = (datetime.now(tz=timezone.utc) - timedelta(days=days)).isoformat()
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT DISTINCT symbol FROM grid_health WHERE recorded_at >= ?",
+            (since,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [row["symbol"] for row in rows]

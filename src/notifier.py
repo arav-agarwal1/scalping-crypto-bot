@@ -1,6 +1,9 @@
 """Discord webhook notifications for trade events."""
 
 import logging
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from typing import Dict
 from typing import List
 from typing import Optional
@@ -8,6 +11,10 @@ from typing import Optional
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+_CALIB_SUPPRESS_WINDOW_SECONDS = 60.0
+_CALIB_SUPPRESS_FAILURES_THRESHOLD = 3
+_CALIB_SUPPRESS_DURATION_MINUTES = 30
 
 
 def _sentiment_color(pnl: Optional[float]) -> int:
@@ -36,6 +43,9 @@ class Notifier:
             webhook_url: Full Discord webhook URL.
         """
         self.webhook_url = webhook_url
+        # Per-symbol state for calibration failure rate-limiting.
+        # Keys are symbol strings; values are dicts with 'recent_failures' and 'suppressed_until'.
+        self._calib_fail_state: Dict[str, Dict] = {}
 
     async def _post_embed(self, title: str, description: str, color: int) -> None:
         """Send a single embed to the Discord webhook.
@@ -266,6 +276,58 @@ class Notifier:
             title=f"CYCLE COMPLETE — {symbol} {pnl_sign}${net_pnl:.2f}",
             description=description,
             color=color,
+        )
+
+    async def notify_calibration_failure(self, symbol: str, reason: str) -> None:
+        """Send a calibration failure alert, rate-limited per symbol.
+
+        After 3 failures within 60 seconds for the same symbol, further
+        notifications are suppressed for 30 minutes to avoid phone spam.
+        The retry logic itself is never suppressed — only the Discord alert.
+
+        Args:
+            symbol: Trading pair that failed calibration.
+            reason: Human-readable description of the failure.
+        """
+        now = datetime.now(tz=timezone.utc)
+        state = self._calib_fail_state.setdefault(
+            symbol,
+            {"recent_failures": [], "suppressed_until": None},
+        )
+
+        suppressed_until: Optional[datetime] = state["suppressed_until"]
+        if suppressed_until is not None:
+            if now < suppressed_until:
+                logger.info(
+                    "Calibration failure alert suppressed for %s until %s",
+                    symbol,
+                    suppressed_until.isoformat(),
+                )
+                return
+            state["suppressed_until"] = None
+            state["recent_failures"] = []
+
+        state["recent_failures"].append(now)
+        state["recent_failures"] = [
+            t for t in state["recent_failures"]
+            if (now - t).total_seconds() <= _CALIB_SUPPRESS_WINDOW_SECONDS
+        ]
+
+        if len(state["recent_failures"]) >= _CALIB_SUPPRESS_FAILURES_THRESHOLD:
+            state["suppressed_until"] = now + timedelta(
+                minutes=_CALIB_SUPPRESS_DURATION_MINUTES
+            )
+            logger.warning(
+                "Calibration failure alerts for %s will be suppressed for %d minutes "
+                "(%d failures in %ds window)",
+                symbol,
+                _CALIB_SUPPRESS_DURATION_MINUTES,
+                len(state["recent_failures"]),
+                int(_CALIB_SUPPRESS_WINDOW_SECONDS),
+            )
+
+        await self.notify_error(
+            f"Grid calibration failed — {symbol}: {reason}"
         )
 
     async def notify_daily_summary(self, summary_date: str, metrics: Dict) -> None:

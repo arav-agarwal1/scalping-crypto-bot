@@ -63,7 +63,7 @@ strategy:
     levels: 20
     spacing_pct: 0.015
     bb_period_days: 20
-    bb_std: 2.0
+    bb_std: 2.5
     recalibration_hour_utc: 0
     sentiment_pause_threshold: -0.3
     sentiment_lookback_minutes: 60

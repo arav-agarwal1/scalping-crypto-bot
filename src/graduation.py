@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict
 from typing import List
+from typing import Optional
 from typing import Tuple
 
 from src.ledger import Ledger
@@ -25,6 +26,7 @@ DCA_BUYS_THRESHOLD = 100
 MAX_DRAWDOWN_THRESHOLD = 0.15
 MAX_SINGLE_DRAWDOWN_THRESHOLD = 0.25
 MIN_TOTAL_RETURN = 0.0
+CALIBRATION_SUCCESS_RATE_THRESHOLD = 0.95
 
 GRADUATION_METRICS_PATH = Path(__file__).parent.parent / "data" / "graduation_metrics.json"
 
@@ -74,6 +76,21 @@ def check_graduation_metrics(
     single_dd_passed = max_single_dd <= MAX_SINGLE_DRAWDOWN_THRESHOLD
     return_passed = net_return >= MIN_TOTAL_RETURN
 
+    calib_symbols = ledger.get_calibration_symbols_with_data(days=DAYS_ELAPSED_THRESHOLD)
+    calib_per_symbol: Dict = {}
+    calib_passed = True
+    for sym in calib_symbols:
+        rate: Optional[float] = ledger.get_calibration_success_rate(
+            sym, days=DAYS_ELAPSED_THRESHOLD
+        )
+        if rate is None:
+            calib_per_symbol[sym] = {"rate": "no_data", "passed": True}
+        else:
+            sym_passed = rate >= CALIBRATION_SUCCESS_RATE_THRESHOLD
+            calib_per_symbol[sym] = {"rate": round(rate, 4), "passed": sym_passed}
+            if not sym_passed:
+                calib_passed = False
+
     if dca_enabled:
         is_graduated = (
             days_passed
@@ -82,6 +99,7 @@ def check_graduation_metrics(
             and drawdown_passed
             and single_dd_passed
             and return_passed
+            and calib_passed
         )
     else:
         is_graduated = (
@@ -90,6 +108,7 @@ def check_graduation_metrics(
             and drawdown_passed
             and single_dd_passed
             and return_passed
+            and calib_passed
         )
 
     per_symbol_cycles: Dict[str, int] = {}
@@ -147,6 +166,13 @@ def check_graduation_metrics(
         "threshold": MIN_TOTAL_RETURN,
         "passed": return_passed,
         "note": "Net realized PnL after fees — any positive value qualifies",
+    }
+    criteria["calibration_health"] = {
+        "current_value": calib_per_symbol,
+        "threshold": CALIBRATION_SUCCESS_RATE_THRESHOLD,
+        "passed": calib_passed,
+        "note": "Per-symbol BB calibration success rate must exceed 95% over 30 days",
+        "per_symbol": calib_per_symbol,
     }
     criteria["news_feed_health"] = {
         "current_value": "not_tracked",
