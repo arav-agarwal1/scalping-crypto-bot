@@ -238,6 +238,68 @@ def run_backtest(
         engine.run(symbol, candles_df)
 
 
+async def heartbeat_loop(
+    notifier,
+    ledger,
+    exchange,
+    grid_symbols,
+) -> None:
+    """Post a Discord heartbeat every 6 hours so the user knows the bot is alive."""
+    import logging
+    from datetime import datetime, timezone, timedelta
+
+    logger = logging.getLogger(__name__)
+    heartbeat_interval_seconds = 6 * 60 * 60
+
+    while True:
+        await asyncio.sleep(heartbeat_interval_seconds)
+        try:
+            usd_balance = exchange.get_balance("USD")
+
+            holdings_value_usd = 0.0
+            total_equity = usd_balance
+            for sym_alloc in grid_symbols:
+                symbol = sym_alloc.symbol
+                base_currency = symbol.split("-")[0]
+                base_balance = exchange.get_balance(base_currency)
+                if base_balance > 0:
+                    current_price = exchange.get_latest_price(symbol)
+                    position_value = base_balance * current_price
+                    holdings_value_usd = holdings_value_usd + position_value
+            total_equity = usd_balance + holdings_value_usd
+
+            cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
+            cycles_last_24h = 0
+            for sym_alloc in grid_symbols:
+                cycles = ledger.get_grid_cycles_by_symbol(sym_alloc.symbol)
+                for cycle in cycles:
+                    exit_time_str = cycle.get("exit_time")
+                    if exit_time_str is None:
+                        continue
+                    try:
+                        exit_time = datetime.fromisoformat(exit_time_str.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    if exit_time.tzinfo is None:
+                        exit_time = exit_time.replace(tzinfo=timezone.utc)
+                    if exit_time >= cutoff_time:
+                        cycles_last_24h = cycles_last_24h + 1
+
+            timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            message_lines = [
+                f"**Time:** {timestamp_str}",
+                f"**Equity:** ${total_equity:.2f}",
+                f"**USD:** ${usd_balance:.2f}",
+                f"**Holdings:** ${holdings_value_usd:.2f}",
+                f"**Cycles last 24h:** {cycles_last_24h}",
+            ]
+            full_message = "\n".join(message_lines)
+            await notifier.notify_info(full_message)
+            logger.info(f"Heartbeat sent: equity=${total_equity:.2f} cycles_24h={cycles_last_24h}")
+        except Exception as e:
+            logger.error(f"Heartbeat failed: {e}")
+
+
 async def run_dca_grid_loop(config, ledger: Ledger) -> None:
     """Concurrent DCA + Grid trading loop for paper and live modes.
 
@@ -289,6 +351,12 @@ async def run_dca_grid_loop(config, ledger: Ledger) -> None:
 
     if isinstance(exchange, PaperExchange):
         strategy_coroutines.append(exchange._fill_check_loop())
+
+    grid_enabled = config.strategy.grid.enabled
+    if grid_enabled:
+        strategy_coroutines.append(
+            heartbeat_loop(notifier, ledger, exchange, config.strategy.grid.symbols)
+        )
 
     if len(strategy_coroutines) == 0:
         console.print("[yellow]No strategies enabled in config — nothing to run.[/yellow]")
