@@ -51,15 +51,14 @@ strategy:
 
   grid:
     enabled: true
+    # Universe trimmed to ETH/SOL for the regime-gated mean-reversion engine.
+    # allocation_pct must sum to 1.0 (validator); MR sizing uses quarter-Kelly,
+    # not these allocations.
     symbols:
-      - symbol: "SOL-USD"
-        allocation_pct: 0.30
-      - symbol: "AVAX-USD"
-        allocation_pct: 0.25
-      - symbol: "LINK-USD"
-        allocation_pct: 0.25
       - symbol: "ETH-USD"
-        allocation_pct: 0.20
+        allocation_pct: 0.50
+      - symbol: "SOL-USD"
+        allocation_pct: 0.50
     levels: 20
     spacing_pct: 0.015
     bb_period_days: 20
@@ -73,6 +72,43 @@ strategy:
     stop_loss_pct: 0.020
     trailing_activation_pct: 0.010
     trailing_distance_pct: 0.007
+
+  # Composite market-regime classifier (ADX + Hurst + Bollinger band width),
+  # computed on daily candles. New buys only fire in a confirmed RANGE regime.
+  regime:
+    adx_range_threshold: 20.0
+    hurst_range_threshold: 0.45
+    bb_width_range_threshold: 0.08
+    persistence_bars: 3
+    adx_period: 14
+    hurst_window: 128
+    bb_width_period: 20
+    bb_width_std: 2.0
+    regime_lookback_days: 60
+
+  # Discrete mean-reversion entry/exit engine (1h signal timeframe).
+  mean_reversion:
+    rsi_entry_threshold: 30.0
+    rsi_period: 14
+    bb_period: 20
+    bb_std: 2.0
+    atr_period: 14
+    atr_stop_multiplier: 1.5
+    time_stop_bars: 10
+    entry_granularity_seconds: 3600
+    candle_lookback: 200
+    max_concurrent_positions: 2
+    max_entries_per_symbol: 2
+
+  # Portfolio risk overlay: quarter-Kelly sizing + 5%-from-peak circuit breaker.
+  portfolio:
+    kelly_multiplier: 0.25
+    kelly_cap: 0.05
+    seed_win_rate: 0.5
+    seed_reward_risk: 1.5
+    kelly_full_weight_trades: 30
+    circuit_breaker_pct: 0.95
+    cooldown_hours: 12
 
   risk:
     total_drawdown_halt_pct: 0.20

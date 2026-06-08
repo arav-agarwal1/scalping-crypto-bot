@@ -211,13 +211,26 @@ class CoinbaseExchange:
             df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
         return df
 
-    def place_limit_buy(self, symbol: str, base_size: float, limit_price: float) -> str:
+    def place_limit_buy(
+        self,
+        symbol: str,
+        base_size: float,
+        limit_price: float,
+        post_only: bool = True,
+    ) -> str:
         """Place a GTC limit buy order.
+
+        Defaults to post_only=True so the order only ever rests on the book as a
+        maker.  The mean-reversion engine relies on this to earn the lower maker
+        fee (0.4%) rather than the taker fee (0.6%) and to avoid crossing the
+        spread on entry.  A post-only order that would immediately cross is
+        rejected by the exchange rather than filled as a taker.
 
         Args:
             symbol: Trading pair, e.g. 'BTC-USD'.
             base_size: Quantity to buy in base currency.
             limit_price: Maximum price to pay per unit.
+            post_only: When True, the order is maker-only (rejected if it crosses).
 
         Returns:
             Order ID string from Coinbase.
@@ -230,6 +243,7 @@ class CoinbaseExchange:
                 product_id=symbol,
                 base_size=str(base_size),
                 limit_price=str(limit_price),
+                post_only=post_only,
             )
         )
         order_id = response.success_response.order_id
@@ -242,13 +256,23 @@ class CoinbaseExchange:
         )
         return order_id
 
-    def place_limit_sell(self, symbol: str, base_size: float, limit_price: float) -> str:
+    def place_limit_sell(
+        self,
+        symbol: str,
+        base_size: float,
+        limit_price: float,
+        post_only: bool = True,
+    ) -> str:
         """Place a GTC limit sell order.
+
+        Defaults to post_only=True so the take-profit rests as a maker order and
+        earns the maker fee.  See place_limit_buy for the maker-fee rationale.
 
         Args:
             symbol: Trading pair.
             base_size: Quantity to sell in base currency.
             limit_price: Minimum price to accept per unit.
+            post_only: When True, the order is maker-only (rejected if it crosses).
 
         Returns:
             Order ID string from Coinbase.
@@ -261,6 +285,7 @@ class CoinbaseExchange:
                 product_id=symbol,
                 base_size=str(base_size),
                 limit_price=str(limit_price),
+                post_only=post_only,
             )
         )
         order_id = response.success_response.order_id

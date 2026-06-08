@@ -330,6 +330,169 @@ def current_drawdown_from_peak(equity_history: List[float]) -> float:
     return float(drawdown)
 
 
+def realized_pnl(trades: List[Dict]) -> float:
+    """Sum of realised PnL across closed trades.
+
+    A trade is realised once it has a non-None 'pnl'.  Distinct from
+    unrealized_pnl, which marks open inventory to market.
+
+    Applies to: all strategies.
+
+    Args:
+        trades: List of trade dicts.
+
+    Returns:
+        Total realised PnL.
+    """
+    closed_trades = [t for t in trades if t.get("pnl") is not None]
+    total = 0.0
+    for trade in closed_trades:
+        total = total + trade["pnl"]
+    return float(total)
+
+
+def unrealized_pnl(open_trades: List[Dict], current_prices: Dict[str, float]) -> float:
+    """Mark-to-market PnL of still-open positions.
+
+    Only trades with no exit_time are counted.  A position whose symbol has no
+    entry in current_prices is skipped (cannot be marked).
+
+    Applies to: mean-reversion / grid (held inventory).
+
+    Args:
+        open_trades: List of trade dicts; open ones have exit_time == None.
+        current_prices: Mapping of symbol to current market price.
+
+    Returns:
+        Total unrealised PnL across markable open positions.
+    """
+    open_positions = [t for t in open_trades if t.get("exit_time") is None]
+    total = 0.0
+    for trade in open_positions:
+        symbol = trade.get("symbol")
+        entry_price = trade.get("entry_price") or 0.0
+        size = trade.get("size") or 0.0
+        current_price = current_prices.get(symbol)
+        price_missing = current_price is None
+        if price_missing:
+            continue
+        total = total + (current_price - entry_price) * size
+    return float(total)
+
+
+def time_in_market_pct(
+    trades: List[Dict],
+    window_start: datetime,
+    window_end: datetime,
+) -> float:
+    """Fraction of the window during which at least one position was open.
+
+    Builds the [entry_time, exit_time] interval of every trade (open trades run
+    to window_end), clips each to the window, merges overlaps, and divides the
+    covered duration by the window length.  This is the complement of
+    time-in-cash.
+
+    Applies to: mean-reversion / grid.
+
+    Args:
+        trades: List of trade dicts with entry_time and optional exit_time.
+        window_start: Start of the measurement window (UTC).
+        window_end: End of the measurement window (UTC).
+
+    Returns:
+        Fraction in [0.0, 1.0]; 0.0 when the window has non-positive length.
+    """
+    total_span_seconds = (window_end - window_start).total_seconds()
+    span_is_non_positive = total_span_seconds <= 0.0
+    if span_is_non_positive:
+        return 0.0
+
+    intervals = _build_holding_intervals(trades, window_start, window_end)
+    merged = _merge_intervals(intervals)
+
+    covered_seconds = 0.0
+    for interval_start, interval_end in merged:
+        covered_seconds = covered_seconds + (interval_end - interval_start).total_seconds()
+
+    fraction = covered_seconds / total_span_seconds
+    return float(fraction)
+
+
+def _parse_time(raw_value) -> Optional[datetime]:
+    """Parse an ISO string or datetime into a datetime, or None.
+
+    Args:
+        raw_value: A datetime, ISO string, or None.
+
+    Returns:
+        A datetime, or None when the input is None.
+    """
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, str):
+        return datetime.fromisoformat(raw_value)
+    return raw_value
+
+
+def _build_holding_intervals(
+    trades: List[Dict],
+    window_start: datetime,
+    window_end: datetime,
+):
+    """Build clipped (start, end) holding intervals for trades within a window.
+
+    Args:
+        trades: List of trade dicts.
+        window_start: Window start (UTC).
+        window_end: Window end (UTC).
+
+    Returns:
+        List of (start, end) datetime tuples clipped to the window.
+    """
+    intervals = []
+    for trade in trades:
+        entry_time = _parse_time(trade.get("entry_time"))
+        if entry_time is None:
+            continue
+
+        exit_time = _parse_time(trade.get("exit_time"))
+        if exit_time is None:
+            exit_time = window_end
+
+        clipped_start = max(entry_time, window_start)
+        clipped_end = min(exit_time, window_end)
+
+        interval_is_valid = clipped_end > clipped_start
+        if interval_is_valid:
+            intervals.append((clipped_start, clipped_end))
+    return intervals
+
+
+def _merge_intervals(intervals):
+    """Merge overlapping (start, end) datetime intervals.
+
+    Args:
+        intervals: List of (start, end) datetime tuples.
+
+    Returns:
+        List of merged, non-overlapping (start, end) tuples sorted by start.
+    """
+    if len(intervals) == 0:
+        return []
+
+    sorted_intervals = sorted(intervals, key=lambda pair: pair[0])
+    merged = [sorted_intervals[0]]
+    for current_start, current_end in sorted_intervals[1:]:
+        last_start, last_end = merged[-1]
+        overlaps = current_start <= last_end
+        if overlaps:
+            new_end = max(last_end, current_end)
+            merged[-1] = (last_start, new_end)
+        else:
+            merged.append((current_start, current_end))
+    return merged
+
+
 def summary(trades: List[Dict]) -> Dict:
     """Compute and return all metrics in one dict.
 

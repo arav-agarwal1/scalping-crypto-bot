@@ -5,10 +5,26 @@ import pandas as pd
 import pytest
 
 from src.indicators import bollinger_position
+from src.indicators import calculate_adx
+from src.indicators import calculate_bollinger_band_width
+from src.indicators import calculate_hurst_exponent
 from src.indicators import ema
 from src.indicators import orderbook_imbalance
 from src.indicators import rsi
 from src.indicators import volume_zscore
+
+
+def _monotonic_trend_bars(n: int, start: float, step: float):
+    """Build (highs, lows, closes) for a steady linear trend with a fixed range."""
+    closes = []
+    highs = []
+    lows = []
+    for i in range(n):
+        close = start - step * i
+        closes.append(close)
+        highs.append(close + 0.2)
+        lows.append(close - 0.2)
+    return highs, lows, closes
 
 
 class TestRsi:
@@ -128,4 +144,104 @@ class TestOrderbookImbalance:
         result_d5 = orderbook_imbalance(bids, asks, depth=5)
         assert abs(result_d5 - 0.5) < 0.001, (
             f"Expected balanced book at depth=5, got {result_d5}"
+        )
+
+
+class TestCalculateAdx:
+    """Tests for the calculate_adx() function."""
+
+    def test_strong_trend_high_adx(self):
+        """A steady one-directional trend should produce a high ADX."""
+        highs, lows, closes = _monotonic_trend_bars(120, 100.0, 0.5)
+        adx_value = calculate_adx(highs, lows, closes, period=14)
+        assert adx_value > 40.0, f"Expected high ADX for a strong trend, got {adx_value}"
+
+    def test_choppy_market_lower_adx_than_trend(self):
+        """A mean-reverting oscillation should produce a much lower ADX than a trend."""
+        rng = np.random.default_rng(7)
+        closes = [100.0 + rng.normal(0.0, 1.0) for _ in range(120)]
+        highs = [c + 0.2 for c in closes]
+        lows = [c - 0.2 for c in closes]
+        chop_adx = calculate_adx(highs, lows, closes, period=14)
+
+        trend_highs, trend_lows, trend_closes = _monotonic_trend_bars(120, 100.0, 0.5)
+        trend_adx = calculate_adx(trend_highs, trend_lows, trend_closes, period=14)
+
+        assert chop_adx < trend_adx, (
+            f"Expected choppy ADX ({chop_adx}) below trend ADX ({trend_adx})"
+        )
+
+    def test_insufficient_data_returns_zero(self):
+        """Fewer than 2*period+1 bars returns 0.0."""
+        adx_value = calculate_adx([1.0, 2.0, 3.0], [0.5, 1.5, 2.5], [0.8, 1.8, 2.8], period=14)
+        assert adx_value == 0.0
+
+    def test_mismatched_lengths_returns_zero(self):
+        """Length mismatch across highs/lows/closes returns 0.0."""
+        highs, lows, closes = _monotonic_trend_bars(60, 100.0, 0.5)
+        adx_value = calculate_adx(highs[:-1], lows, closes, period=14)
+        assert adx_value == 0.0
+
+
+class TestCalculateHurstExponent:
+    """Tests for the calculate_hurst_exponent() function (R/S estimate)."""
+
+    def test_momentum_series_hurst_above_half(self):
+        """A drifting/momentum price series should give Hurst > 0.5."""
+        rng = np.random.default_rng(1)
+        returns = np.zeros(400)
+        for i in range(1, 400):
+            returns[i] = 0.6 * returns[i - 1] + rng.normal(0.0, 1.0)
+        prices = list(100.0 + np.cumsum(returns))
+        hurst_value = calculate_hurst_exponent(prices, window=128)
+        assert hurst_value > 0.5, f"Expected Hurst > 0.5 for momentum, got {hurst_value}"
+
+    def test_mean_reverting_series_hurst_below_half(self):
+        """A mean-reverting price series should give Hurst < 0.5."""
+        rng = np.random.default_rng(1)
+        returns = np.zeros(400)
+        for i in range(1, 400):
+            returns[i] = -0.6 * returns[i - 1] + rng.normal(0.0, 1.0)
+        prices = list(100.0 + np.cumsum(returns))
+        hurst_value = calculate_hurst_exponent(prices, window=128)
+        assert hurst_value < 0.5, f"Expected Hurst < 0.5 for mean reversion, got {hurst_value}"
+
+    def test_insufficient_data_returns_half(self):
+        """Fewer than `window` prices returns the neutral 0.5."""
+        hurst_value = calculate_hurst_exponent([1.0, 2.0, 3.0], window=128)
+        assert hurst_value == 0.5
+
+    def test_flat_series_returns_half(self):
+        """A flat series has zero variance, so Hurst is the neutral 0.5."""
+        hurst_value = calculate_hurst_exponent([50.0] * 200, window=128)
+        assert hurst_value == 0.5
+
+
+class TestCalculateBollingerBandWidth:
+    """Tests for the calculate_bollinger_band_width() function."""
+
+    def test_known_alternating_series_width(self):
+        """Alternating 8/12 over 20 bars: mean=10, pop std=2, width=(14-6)/10=0.8."""
+        closes = [8.0, 12.0] * 10
+        width = calculate_bollinger_band_width(closes, period=20, num_std=2.0)
+        assert abs(width - 0.8) < 1e-9, f"Expected width 0.8, got {width}"
+
+    def test_flat_series_width_zero(self):
+        """A flat series has zero std, so band width is 0.0."""
+        width = calculate_bollinger_band_width([25.0] * 30, period=20, num_std=2.0)
+        assert width == 0.0
+
+    def test_insufficient_data_returns_zero(self):
+        """Fewer than `period` closes returns 0.0."""
+        width = calculate_bollinger_band_width([1.0, 2.0, 3.0], period=20, num_std=2.0)
+        assert width == 0.0
+
+    def test_high_vol_window_wider_than_low_vol(self):
+        """A higher-volatility window should produce a wider band than a calm one."""
+        calm = [100.0 + (0.1 if i % 2 == 0 else -0.1) for i in range(20)]
+        volatile = [100.0 + (5.0 if i % 2 == 0 else -5.0) for i in range(20)]
+        calm_width = calculate_bollinger_band_width(calm, period=20, num_std=2.0)
+        volatile_width = calculate_bollinger_band_width(volatile, period=20, num_std=2.0)
+        assert volatile_width > calm_width, (
+            f"Expected volatile width ({volatile_width}) > calm width ({calm_width})"
         )

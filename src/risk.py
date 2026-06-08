@@ -8,11 +8,15 @@ halt and per-ticker exposure cap; those are checked via separate helper methods.
 import logging
 import math
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
+from typing import Dict
+from typing import List
 from typing import Optional
 from typing import Tuple
 
 from src.config import Config
+from src.config import PortfolioRiskConfig
 
 logger = logging.getLogger(__name__)
 
@@ -324,3 +328,274 @@ class RiskManager:
             )
             return False, reason
         return True, "no concurrent positions"
+
+
+class PortfolioRiskManager:
+    """Portfolio-level risk overlay for the regime-gated mean-reversion engine.
+
+    Two responsibilities:
+
+    - **Quarter-Kelly position sizing.**  Full Kelly is f = (b*p - q) / b where
+      b is the reward/risk ratio, p the win rate and q = 1 - p.  Only a quarter
+      of that is used and the result is capped, to keep position sizes
+      conservative even when the edge estimate is optimistic.  The win rate and
+      reward/risk inputs are seeded from config and blended toward rolling
+      realised statistics as closed trades accumulate.
+
+    - **Drawdown circuit breaker.**  When equity falls to circuit_breaker_pct of
+      the rolling peak, new entries are halted and a cooldown window is started.
+    """
+
+    kelly_multiplier: float
+    kelly_cap: float
+    circuit_breaker_pct: float
+    cooldown_hours: int
+    seed_win_rate: float
+    seed_reward_risk: float
+    kelly_full_weight_trades: int
+    cooldown_until: Optional[datetime]
+
+    def __init__(
+        self,
+        kelly_multiplier: float = 0.25,
+        kelly_cap: float = 0.05,
+        circuit_breaker_pct: float = 0.95,
+        cooldown_hours: int = 12,
+        seed_win_rate: float = 0.5,
+        seed_reward_risk: float = 1.5,
+        kelly_full_weight_trades: int = 30,
+    ) -> None:
+        """Initialise the portfolio risk overlay.
+
+        Args:
+            kelly_multiplier: Fraction of full Kelly to use (0.25 = quarter-Kelly).
+            kelly_cap: Absolute cap on the returned fraction (e.g. 0.05 = 5%).
+            circuit_breaker_pct: Equity-to-peak ratio that halts new entries.
+            cooldown_hours: Cooldown length after the breaker trips.
+            seed_win_rate: Prior win rate used before enough trades accumulate.
+            seed_reward_risk: Prior reward/risk ratio used before enough trades.
+            kelly_full_weight_trades: Trade count at which rolling stats fully
+                replace the seeds in the blend.
+        """
+        self.kelly_multiplier = kelly_multiplier
+        self.kelly_cap = kelly_cap
+        self.circuit_breaker_pct = circuit_breaker_pct
+        self.cooldown_hours = cooldown_hours
+        self.seed_win_rate = seed_win_rate
+        self.seed_reward_risk = seed_reward_risk
+        self.kelly_full_weight_trades = kelly_full_weight_trades
+        self.cooldown_until = None
+
+    @classmethod
+    def from_config(cls, portfolio_config: PortfolioRiskConfig) -> "PortfolioRiskManager":
+        """Build a PortfolioRiskManager from a PortfolioRiskConfig dataclass.
+
+        Args:
+            portfolio_config: Parsed strategy.portfolio configuration.
+
+        Returns:
+            A PortfolioRiskManager initialised from the config values.
+        """
+        return cls(
+            kelly_multiplier=portfolio_config.kelly_multiplier,
+            kelly_cap=portfolio_config.kelly_cap,
+            circuit_breaker_pct=portfolio_config.circuit_breaker_pct,
+            cooldown_hours=portfolio_config.cooldown_hours,
+            seed_win_rate=portfolio_config.seed_win_rate,
+            seed_reward_risk=portfolio_config.seed_reward_risk,
+            kelly_full_weight_trades=portfolio_config.kelly_full_weight_trades,
+        )
+
+    def quarter_kelly_fraction(self, win_rate: float, reward_risk_ratio: float) -> float:
+        """Compute the quarter-Kelly equity fraction for a trade.
+
+        Full Kelly is f = (b*p - q) / b with b = reward_risk_ratio, p = win_rate,
+        q = 1 - win_rate.  The returned value is kelly_multiplier * f, floored at
+        0.0 and capped at kelly_cap.
+
+        Args:
+            win_rate: Estimated probability of a winning trade, in [0, 1].
+            reward_risk_ratio: Average win size divided by average loss size.
+
+        Returns:
+            The fraction of equity to risk, in [0.0, kelly_cap].
+        """
+        invalid_ratio = reward_risk_ratio <= 0.0
+        if invalid_ratio:
+            return 0.0
+
+        win_probability = win_rate
+        loss_probability = 1.0 - win_rate
+        reward_risk = reward_risk_ratio
+        full_kelly = (reward_risk * win_probability - loss_probability) / reward_risk
+
+        fraction = self.kelly_multiplier * full_kelly
+
+        below_floor = fraction < 0.0
+        if below_floor:
+            fraction = 0.0
+
+        above_cap = fraction > self.kelly_cap
+        if above_cap:
+            fraction = self.kelly_cap
+
+        return float(fraction)
+
+    def position_size(self, equity: float, kelly_fraction: float, price: float) -> float:
+        """Convert a Kelly fraction into a base-asset quantity.
+
+        Args:
+            equity: Current total equity in quote currency.
+            kelly_fraction: Fraction of equity to deploy (from quarter_kelly_fraction).
+            price: Current asset price.
+
+        Returns:
+            Quantity in base currency, floored to 8 decimals.  Returns 0.0 when
+            the price is non-positive.
+        """
+        invalid_price = price <= 0.0
+        if invalid_price:
+            return 0.0
+
+        dollar_allocation = equity * kelly_fraction
+        raw_quantity = dollar_allocation / price
+        floored_quantity = math.floor(raw_quantity * 1e8) / 1e8
+        return float(floored_quantity)
+
+    def check_circuit_breaker(self, current_equity: float, peak_equity: float) -> bool:
+        """Return True when new entries should be halted on drawdown.
+
+        Args:
+            current_equity: Current total equity.
+            peak_equity: Rolling peak equity since the session began.
+
+        Returns:
+            True when current_equity has fallen to circuit_breaker_pct of the
+            peak (or below); False otherwise, including when no peak exists yet.
+        """
+        no_peak = peak_equity <= 0.0
+        if no_peak:
+            return False
+
+        breached = current_equity <= peak_equity * self.circuit_breaker_pct
+        return breached
+
+    def start_cooldown(self, now: datetime) -> None:
+        """Begin a cooldown window of cooldown_hours starting at `now`.
+
+        Args:
+            now: The current UTC time.
+        """
+        self.cooldown_until = now + timedelta(hours=self.cooldown_hours)
+
+    def is_in_cooldown(self, now: datetime) -> bool:
+        """Return True while `now` is before the cooldown deadline.
+
+        Args:
+            now: The current UTC time.
+
+        Returns:
+            True if a cooldown is active, False otherwise.
+        """
+        no_cooldown = self.cooldown_until is None
+        if no_cooldown:
+            return False
+
+        in_cooldown = now < self.cooldown_until
+        return in_cooldown
+
+    def atr_stop_price(
+        self, entry_price: float, atr_value: float, multiplier: float = 1.5
+    ) -> float:
+        """Compute the ATR-based hard-stop price for a long position.
+
+        Args:
+            entry_price: The fill price of the long entry.
+            atr_value: The current Average True Range.
+            multiplier: ATR multiple for the stop distance, default 1.5.
+
+        Returns:
+            The stop price = entry_price - multiplier * atr_value.
+        """
+        stop_price = entry_price - multiplier * atr_value
+        return float(stop_price)
+
+    def blended_kelly_inputs(self, closed_trades: List[Dict]) -> Tuple[float, float]:
+        """Blend config-seeded Kelly inputs toward rolling realised statistics.
+
+        The realised win rate and reward/risk ratio are computed from closed
+        trades, then each is blended toward the seed with weight
+        w = min(1.0, n / kelly_full_weight_trades), where n is the number of
+        completed trades.  With no completed trades the seeds are returned
+        unchanged.
+
+        Args:
+            closed_trades: Trade dicts; only those with a non-None 'pnl' count.
+
+        Returns:
+            Tuple of (win_rate, reward_risk_ratio) for quarter_kelly_fraction.
+        """
+        completed_trades = [t for t in closed_trades if t.get("pnl") is not None]
+        trade_count = len(completed_trades)
+        if trade_count == 0:
+            return self.seed_win_rate, self.seed_reward_risk
+
+        rolling_win_rate = self._rolling_win_rate(completed_trades)
+        rolling_reward_risk = self._rolling_reward_risk(completed_trades)
+
+        weight = min(1.0, trade_count / float(self.kelly_full_weight_trades))
+
+        blended_win_rate = (1.0 - weight) * self.seed_win_rate + weight * rolling_win_rate
+        blended_reward_risk = (
+            (1.0 - weight) * self.seed_reward_risk + weight * rolling_reward_risk
+        )
+        return float(blended_win_rate), float(blended_reward_risk)
+
+    def _rolling_win_rate(self, completed_trades: List[Dict]) -> float:
+        """Compute the realised win rate from completed trades.
+
+        Args:
+            completed_trades: Trades with a non-None 'pnl'.
+
+        Returns:
+            Win rate in [0, 1]; the seed when the list is empty.
+        """
+        if len(completed_trades) == 0:
+            return self.seed_win_rate
+
+        winning_trades = [t for t in completed_trades if t["pnl"] > 0.0]
+        win_count = len(winning_trades)
+        total_count = len(completed_trades)
+        return win_count / float(total_count)
+
+    def _rolling_reward_risk(self, completed_trades: List[Dict]) -> float:
+        """Compute the realised reward/risk ratio (avg win / avg loss).
+
+        Args:
+            completed_trades: Trades with a non-None 'pnl'.
+
+        Returns:
+            Reward/risk ratio; the seed when there are no wins or no losses.
+        """
+        gains: List[float] = []
+        losses: List[float] = []
+        for trade in completed_trades:
+            pnl_value = trade["pnl"]
+            if pnl_value > 0.0:
+                gains.append(pnl_value)
+            elif pnl_value < 0.0:
+                losses.append(abs(pnl_value))
+
+        no_gains = len(gains) == 0
+        no_losses = len(losses) == 0
+        if no_gains or no_losses:
+            return self.seed_reward_risk
+
+        average_gain = sum(gains) / len(gains)
+        average_loss = sum(losses) / len(losses)
+
+        loss_is_zero = average_loss == 0.0
+        if loss_is_zero:
+            return self.seed_reward_risk
+
+        return average_gain / average_loss

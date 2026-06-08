@@ -29,7 +29,7 @@ from src.metrics import summary as compute_summary
 from src.news_feed import NewsFeed
 from src.notifier import Notifier
 from src.paper_exchange import PaperExchange
-from src.range_calibrator import RangeCalibrator
+from src.risk import PortfolioRiskManager
 from src.risk import RiskManager
 
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s — %(message)s"
@@ -199,30 +199,27 @@ def run_backtest(
 
     is_dca_grid_mode = config.strategy.mode == "dca_grid"
     if is_dca_grid_mode:
-        dca_symbol = config.strategy.dca.symbol
-        # TODO: multi-symbol grid backtest — currently simulates only the first symbol
-        grid_symbol = (
-            config.strategy.grid.symbols[0].symbol
-            if config.strategy.grid.symbols
-            else "SOL-USD"
-        )
-        btc_candles = pd.DataFrame()
-        if config.strategy.dca.enabled:
+        mr_granularity = config.strategy.mean_reversion.entry_granularity_seconds
+        candles_by_symbol = {}
+        for sym_alloc in config.strategy.grid.symbols:
+            symbol = sym_alloc.symbol
             console.print(
-                f"Loading DCA candles ({dca_symbol}, {lookback_days}d ending {date_label})..."
+                f"Loading {symbol} candles ({lookback_days}d, {mr_granularity}s bars, "
+                f"ending {date_label})..."
             )
-            btc_candles = engine.load_historical_candles(dca_symbol, lookback_days, end_date=end_date)
-        console.print(
-            f"Loading Grid candles for Grid ({grid_symbol}, {lookback_days}d ending {date_label})..."
-        )
-        grid_candles = engine.load_historical_candles(grid_symbol, lookback_days, end_date=end_date)
+            candles_df = engine.load_historical_candles(
+                symbol, lookback_days, end_date=end_date, granularity_seconds=mr_granularity
+            )
+            if len(candles_df) == 0:
+                console.print(f"[yellow]No candles loaded for {symbol}.[/yellow]")
+                continue
+            candles_by_symbol[symbol] = candles_df
 
-        if len(btc_candles) == 0 and config.strategy.dca.enabled:
-            console.print(f"[yellow]No candles loaded for {dca_symbol}.[/yellow]")
-        if len(grid_candles) == 0:
-            console.print(f"[yellow]No candles loaded for {grid_symbol}.[/yellow]")
+        if len(candles_by_symbol) == 0:
+            console.print("[yellow]No candles loaded for any symbol — nothing to simulate.[/yellow]")
+            return
 
-        engine.run_dca_grid_backtest(btc_candles, grid_candles)
+        engine.run_regime_mr_backtest(candles_by_symbol)
         return
 
     for symbol in config.symbols:
@@ -271,9 +268,12 @@ async def heartbeat_loop(
             cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
             cycles_last_24h = 0
             for sym_alloc in grid_symbols:
-                cycles = ledger.get_grid_cycles_by_symbol(sym_alloc.symbol)
-                for cycle in cycles:
-                    exit_time_str = cycle.get("exit_time")
+                symbol_trades = ledger.get_trades_by_symbol(sym_alloc.symbol)
+                for trade in symbol_trades:
+                    is_mr_trade = trade.get("strategy") == "mr"
+                    if not is_mr_trade:
+                        continue
+                    exit_time_str = trade.get("exit_time")
                     if exit_time_str is None:
                         continue
                     try:
@@ -339,14 +339,15 @@ async def run_dca_grid_loop(config, ledger: Ledger) -> None:
 
     grid_enabled = config.strategy.grid.enabled
     if grid_enabled:
-        range_calibrator = RangeCalibrator(config, exchange)
-        grid_strategy = GridStrategy(config, exchange, news_feed, ledger, notifier, range_calibrator)
+        portfolio_risk = PortfolioRiskManager.from_config(config.strategy.portfolio_risk)
+        grid_strategy = GridStrategy(config, exchange, news_feed, ledger, notifier, portfolio_risk)
         strategy_coroutines.append(grid_strategy.run())
+        mr_cfg = config.strategy.mean_reversion
         for sym_alloc in config.strategy.grid.symbols:
             console.print(
-                f"[dim]Grid: {sym_alloc.symbol} {sym_alloc.allocation_pct * 100:.0f}% "
-                f"{config.strategy.grid.levels} levels @ "
-                f"{config.strategy.grid.spacing_pct * 100:.1f}% spacing[/dim]"
+                f"[dim]Mean-reversion: {sym_alloc.symbol} — regime-gated, "
+                f"quarter-Kelly sizing, {mr_cfg.atr_stop_multiplier:.1f}x ATR stop, "
+                f"{mr_cfg.time_stop_bars}-bar time stop[/dim]"
             )
 
     if isinstance(exchange, PaperExchange):

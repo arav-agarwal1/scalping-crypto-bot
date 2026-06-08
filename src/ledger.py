@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS grid_health (
 );
 """
 
+CREATE_REGIME_SNAPSHOTS_TABLE = """
+CREATE TABLE IF NOT EXISTS regime_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    recorded_at TIMESTAMP NOT NULL,
+    regime TEXT NOT NULL,
+    adx REAL,
+    hurst REAL,
+    bb_width REAL
+);
+"""
+
 CREATE_INDEX_MODE = """
 CREATE INDEX IF NOT EXISTS idx_trades_mode ON trades(mode);
 """
@@ -79,6 +91,10 @@ CREATE INDEX IF NOT EXISTS idx_trades_entry_time ON trades(entry_time);
 
 CREATE_INDEX_GRID_HEALTH = """
 CREATE INDEX IF NOT EXISTS idx_grid_health_symbol_time ON grid_health(symbol, recorded_at);
+"""
+
+CREATE_INDEX_REGIME_SNAPSHOTS = """
+CREATE INDEX IF NOT EXISTS idx_regime_snapshots_symbol_time ON regime_snapshots(symbol, recorded_at);
 """
 
 
@@ -113,9 +129,11 @@ class Ledger:
         cursor.execute(CREATE_DAILY_EQUITY_TABLE)
         cursor.execute(CREATE_GRID_CALIBRATIONS_TABLE)
         cursor.execute(CREATE_GRID_HEALTH_TABLE)
+        cursor.execute(CREATE_REGIME_SNAPSHOTS_TABLE)
         cursor.execute(CREATE_INDEX_MODE)
         cursor.execute(CREATE_INDEX_ENTRY_TIME)
         cursor.execute(CREATE_INDEX_GRID_HEALTH)
+        cursor.execute(CREATE_INDEX_REGIME_SNAPSHOTS)
         self._migrate_trades_columns(cursor)
         conn.commit()
         conn.close()
@@ -632,3 +650,95 @@ class Ledger:
         rows = cursor.fetchall()
         conn.close()
         return [row["symbol"] for row in rows]
+
+    def record_regime_snapshot(
+        self,
+        symbol: str,
+        regime: str,
+        adx: float,
+        hurst: float,
+        bb_width: float,
+    ) -> int:
+        """Record the classified market regime and its component indicators.
+
+        Args:
+            symbol: Trading pair, e.g. 'ETH-USD'.
+            regime: Regime label, e.g. 'range', 'trend', 'uncertain'.
+            adx: The ADX value at classification time.
+            hurst: The Hurst exponent at classification time.
+            bb_width: The Bollinger band width at classification time.
+
+        Returns:
+            The auto-incremented row id.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO regime_snapshots (symbol, recorded_at, regime, adx, hurst, bb_width)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                symbol,
+                datetime.now(tz=timezone.utc).isoformat(),
+                regime,
+                adx,
+                hurst,
+                bb_width,
+            ),
+        )
+        row_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return row_id
+
+    def get_regime_snapshots(self, symbol: str, days: int = 30) -> List[Dict]:
+        """Retrieve regime snapshots for a symbol over the last N days.
+
+        Args:
+            symbol: Trading pair.
+            days: Look-back window in days.
+
+        Returns:
+            List of snapshot dicts ordered by recorded_at ascending.
+        """
+        since = (datetime.now(tz=timezone.utc) - timedelta(days=days)).isoformat()
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM regime_snapshots
+            WHERE symbol = ? AND recorded_at >= ?
+            ORDER BY recorded_at
+            """,
+            (symbol, since),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def get_latest_regime(self, symbol: str) -> Optional[str]:
+        """Return the most recently recorded regime label for a symbol.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            The latest regime string, or None if no snapshot exists.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT regime FROM regime_snapshots
+            WHERE symbol = ?
+            ORDER BY recorded_at DESC
+            LIMIT 1
+            """,
+            (symbol,),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        if row is None:
+            return None
+        return str(row["regime"])

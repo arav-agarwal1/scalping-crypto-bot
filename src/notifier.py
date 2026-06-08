@@ -333,27 +333,68 @@ class Notifier:
     async def notify_daily_summary(self, summary_date: str, metrics: Dict) -> None:
         """Send a daily metrics summary embed.
 
+        Renders the core trade metrics, then appends regime-engine tracking
+        lines (per-symbol regime, time-in-market vs cash, realised vs unrealised
+        PnL, rolling peak equity) when those optional keys are present.
+
         Args:
             summary_date: ISO date string for the trading day.
-            metrics: Dict from metrics.summary() plus equity fields.
+            metrics: Dict from metrics.summary() plus optional engine fields:
+                regimes (Dict[str, str]), time_in_market_pct, realized_pnl,
+                unrealized_pnl, peak_equity.
         """
         trade_count = metrics.get("trade_count", 0)
         total_ret = metrics.get("total_return", 0.0)
         win_pct = metrics.get("win_rate", 0.0) * 100.0
-        sharpe = metrics.get("sharpe_ratio", 0.0)
         max_dd = metrics.get("max_drawdown", 0.0) * 100.0
 
         total_ret_sign = "+" if total_ret >= 0.0 else ""
-        description = (
-            f"**Date:** {summary_date}\n"
-            f"**Trades:** {trade_count}\n"
-            f"**PnL:** {total_ret_sign}{total_ret:.4f}\n"
-            f"**Win Rate:** {win_pct:.1f}%\n"
-            f"**Sharpe:** {sharpe:.2f}\n"
-            f"**Max Drawdown:** {max_dd:.2f}%"
-        )
+        core_lines = [
+            f"**Date:** {summary_date}",
+            f"**Trades:** {trade_count}",
+            f"**Realized PnL:** {total_ret_sign}{total_ret:.4f}",
+            f"**Win Rate:** {win_pct:.1f}%",
+            f"**Max Drawdown:** {max_dd:.2f}%",
+        ]
+
+        engine_lines = self._build_engine_summary_lines(metrics)
+        description = "\n".join(core_lines + engine_lines)
+
         await self._post_embed(
             title=f"Daily Summary — {summary_date}",
             description=description,
             color=0x95A5A6,
         )
+
+    def _build_engine_summary_lines(self, metrics: Dict) -> List[str]:
+        """Build the optional regime-engine lines for the daily summary.
+
+        Args:
+            metrics: The metrics dict passed to notify_daily_summary.
+
+        Returns:
+            A list of formatted lines for any engine fields that are present.
+        """
+        lines: List[str] = []
+
+        regimes = metrics.get("regimes")
+        if regimes is not None:
+            regime_text = ", ".join(f"{sym}={label}" for sym, label in sorted(regimes.items()))
+            lines.append(f"**Regimes:** {regime_text}")
+
+        time_in_market = metrics.get("time_in_market_pct")
+        if time_in_market is not None:
+            in_market_pct = time_in_market * 100.0
+            in_cash_pct = (1.0 - time_in_market) * 100.0
+            lines.append(f"**Time in Market:** {in_market_pct:.1f}% (cash {in_cash_pct:.1f}%)")
+
+        unrealized = metrics.get("unrealized_pnl")
+        if unrealized is not None:
+            unrealized_sign = "+" if unrealized >= 0.0 else ""
+            lines.append(f"**Unrealized PnL:** {unrealized_sign}{unrealized:.4f}")
+
+        peak = metrics.get("peak_equity")
+        if peak is not None:
+            lines.append(f"**Peak Equity:** ${peak:,.2f}")
+
+        return lines

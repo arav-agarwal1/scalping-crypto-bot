@@ -17,11 +17,13 @@ from typing import List
 from typing import Optional
 from typing import Tuple
 
+import numpy as np
 import pandas as pd
 from rich.console import Console
 from rich.table import Table
 
 from src.config import Config
+from src.indicators import calculate_atr
 from src.indicators import ema
 from src.indicators import orderbook_imbalance
 from src.indicators import rsi
@@ -32,7 +34,12 @@ from src.metrics import grid_cycle_count
 from src.metrics import max_drawdown
 from src.metrics import summary as compute_summary
 from src.range_calibrator import compute_grid_range_from_candles
+from src.regime_detector import MarketRegime
+from src.regime_detector import RegimeDetector
+from src.risk import PortfolioRiskManager
 from src.risk import RiskManager
+from src.signals import _bollinger_bands
+from src.signals import generate_mean_reversion_signal
 from src.legacy.scalping_signals import should_enter_long
 
 logger = logging.getLogger(__name__)
@@ -354,11 +361,30 @@ class BacktestEngine:
             grid_allocation=grid_allocation,
         )
 
+    def run_regime_mr_backtest(self, candles_by_symbol: Dict[str, pd.DataFrame]) -> Dict:
+        """Replay the regime-gated mean-reversion engine across multiple symbols.
+
+        Sentiment is not modelled, but the regime gate is fully exercised because
+        it is computed from price.  Records strategy='mr' trades to the ledger and
+        prints per-symbol and portfolio result tables.
+
+        Args:
+            candles_by_symbol: Mapping of symbol to its entry-timeframe OHLCV frame.
+
+        Returns:
+            The portfolio result dict from _simulate_regime_mr.
+        """
+        self.console.print("\n[bold blue]Regime-Gated Mean-Reversion Backtest[/bold blue]")
+        result = _simulate_regime_mr(self.config, candles_by_symbol, ledger=self.ledger)
+        _print_regime_mr_results(self.console, result)
+        return result
+
     def load_historical_candles(
         self,
         symbol: str,
         lookback_days: int,
         end_date: Optional[datetime] = None,
+        granularity_seconds: Optional[int] = None,
     ) -> pd.DataFrame:
         """Fetch historical candles from Coinbase REST API.
 
@@ -378,7 +404,8 @@ class BacktestEngine:
             api_secret=self.config.coinbase_private_key,
         )
 
-        granularity_seconds = self.config.candle_granularity_seconds
+        if granularity_seconds is None:
+            granularity_seconds = self.config.candle_granularity_seconds
         _GRANULARITY_MAP = {
             60: "ONE_MINUTE",
             300: "FIVE_MINUTE",
@@ -825,8 +852,586 @@ def _resample_to_daily(candles_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Regime-gated mean-reversion simulation
+# ---------------------------------------------------------------------------
+
+
+def generate_trend_candles(
+    start_price: float,
+    end_price: float,
+    bars: int,
+    start_unix: int,
+    granularity_seconds: int = 3600,
+    noise_frac: float = 0.0015,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Generate a deterministic noisy linear price path (a strong trend).
+
+    The steady drift produces a high ADX so the regime classifier labels the
+    window TREND, which suspends new mean-reversion buys.  Used by the June 2-7
+    drawdown scenario test.
+
+    Args:
+        start_price: Price of the first bar.
+        end_price: Approximate price of the last bar.
+        bars: Number of bars to generate.
+        start_unix: Unix timestamp of the first bar.
+        granularity_seconds: Seconds per bar, default 3600 (1h).
+        noise_frac: Gaussian noise as a fraction of price.
+        seed: RNG seed for determinism.
+
+    Returns:
+        OHLCV DataFrame with columns time, open, high, low, close, volume.
+    """
+    rng = np.random.default_rng(seed)
+    if bars > 1:
+        step = (end_price - start_price) / (bars - 1)
+    else:
+        step = 0.0
+
+    rows = []
+    previous_close = start_price
+    for i in range(bars):
+        base_price = start_price + step * i
+        noise = rng.normal(0.0, base_price * noise_frac)
+        close_price = base_price + noise
+        open_price = previous_close
+        wick = base_price * 0.0008 + abs(noise) * 0.5
+        high_price = max(open_price, close_price) + wick
+        low_price = min(open_price, close_price) - wick
+        rows.append({
+            "time": start_unix + i * granularity_seconds,
+            "open": open_price,
+            "high": high_price,
+            "low": low_price,
+            "close": close_price,
+            "volume": 1000.0,
+        })
+        previous_close = close_price
+    return pd.DataFrame(rows)
+
+
+def generate_range_candles(
+    level: float,
+    amplitude: float,
+    bars: int,
+    start_unix: int,
+    granularity_seconds: int = 3600,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Generate a deterministic mean-reverting oscillation (a calm range).
+
+    Negatively autocorrelated shocks keep ADX and the Hurst exponent low and the
+    bands squeezed, so the classifier labels the window RANGE and dips below the
+    lower band trigger entries.  Used as the control for the scenario test.
+
+    Args:
+        level: Central price the series reverts toward.
+        amplitude: Standard deviation of the per-bar shocks.
+        bars: Number of bars to generate.
+        start_unix: Unix timestamp of the first bar.
+        granularity_seconds: Seconds per bar, default 3600 (1h).
+        seed: RNG seed for determinism.
+
+    Returns:
+        OHLCV DataFrame with columns time, open, high, low, close, volume.
+    """
+    rng = np.random.default_rng(seed)
+    rows = []
+    previous_shock = 0.0
+    previous_close = level
+    for i in range(bars):
+        shock = -0.5 * previous_shock + rng.normal(0.0, amplitude)
+        previous_shock = shock
+        close_price = level + shock
+        open_price = previous_close
+        wick = amplitude * 0.3
+        high_price = max(open_price, close_price) + wick
+        low_price = min(open_price, close_price) - wick
+        rows.append({
+            "time": start_unix + i * granularity_seconds,
+            "open": open_price,
+            "high": high_price,
+            "low": low_price,
+            "close": close_price,
+            "volume": 1000.0,
+        })
+        previous_close = close_price
+    return pd.DataFrame(rows)
+
+
+def _index_rows_by_time(candles_by_symbol: Dict[str, pd.DataFrame]) -> Dict[int, Dict]:
+    """Index candle rows by timestamp so symbols can be replayed in lockstep.
+
+    Args:
+        candles_by_symbol: Mapping of symbol to its OHLCV DataFrame.
+
+    Returns:
+        Mapping of unix time to {symbol: row} for every bar across all symbols.
+    """
+    rows_by_time: Dict[int, Dict] = {}
+    for symbol, candles_df in candles_by_symbol.items():
+        for _index, row in candles_df.iterrows():
+            bar_time = int(row["time"])
+            if bar_time not in rows_by_time:
+                rows_by_time[bar_time] = {}
+            rows_by_time[bar_time][symbol] = row
+    return rows_by_time
+
+
+class _MRBacktestPortfolio:
+    """Mutable portfolio state for the mean-reversion backtest simulation.
+
+    Holds per-symbol regime detectors, rolling candle windows, open positions,
+    and shared cash/equity so the portfolio circuit breaker and concurrency caps
+    operate across all symbols exactly as the live engine does.
+    """
+
+    def __init__(self, config: Config, ledger: Optional[Ledger]) -> None:
+        """Initialise an empty portfolio from config.
+
+        Args:
+            config: Bot configuration.
+            ledger: Optional ledger to record simulated trades.
+        """
+        self.config = config
+        self.ledger = ledger
+        self.mr_cfg = config.strategy.mean_reversion
+        self.regime_cfg = config.strategy.regime
+        self.maker_fee = config.paper_maker_fee_pct
+        self.taker_fee = config.paper_taker_fee_pct
+        self.portfolio_risk = PortfolioRiskManager.from_config(config.strategy.portfolio_risk)
+
+        self.symbols: List[str] = []
+        self.detectors: Dict[str, RegimeDetector] = {}
+        self.windows: Dict[str, Dict[str, List[float]]] = {}
+        self.open_positions: Dict[str, List[Dict]] = {}
+        self.regimes: Dict[str, MarketRegime] = {}
+        self.last_close: Dict[str, Optional[float]] = {}
+        self.per_symbol: Dict[str, Dict] = {}
+
+        self.cash = config.paper_starting_equity
+        self.peak_equity = config.paper_starting_equity
+        self.max_drawdown = 0.0
+        self.buys_placed = 0
+        self.completed_trades = 0
+        self.realized = 0.0
+        self.total_fees = 0.0
+        self.bars_in_market = 0
+        self.bars_total = 0
+        self.regime_counts = {"range": 0, "trend": 0, "uncertain": 0}
+        self.closed_records: List[Dict] = []
+
+    def add_symbol(self, symbol: str) -> None:
+        """Register a symbol and initialise its per-symbol state."""
+        self.symbols.append(symbol)
+        self.detectors[symbol] = RegimeDetector.from_config(self.regime_cfg)
+        self.windows[symbol] = {"highs": [], "lows": [], "closes": []}
+        self.open_positions[symbol] = []
+        self.regimes[symbol] = MarketRegime.UNCERTAIN
+        self.last_close[symbol] = None
+        self.per_symbol[symbol] = {"buys": 0, "trades": 0, "realized": 0.0}
+
+    def ingest_bar(self, symbol: str, row) -> None:
+        """Append a bar to a symbol's rolling window."""
+        self.windows[symbol]["highs"].append(float(row["high"]))
+        self.windows[symbol]["lows"].append(float(row["low"]))
+        self.windows[symbol]["closes"].append(float(row["close"]))
+        self.last_close[symbol] = float(row["close"])
+
+    def _window(self, symbol: str) -> Tuple[List[float], List[float], List[float]]:
+        """Return the trimmed (highs, lows, closes) window for a symbol."""
+        lookback = self.mr_cfg.candle_lookback
+        highs = self.windows[symbol]["highs"][-lookback:]
+        lows = self.windows[symbol]["lows"][-lookback:]
+        closes = self.windows[symbol]["closes"][-lookback:]
+        return highs, lows, closes
+
+    def classify(self, symbol: str) -> MarketRegime:
+        """Classify and confirm the regime for a symbol, tallying the label."""
+        highs, lows, closes = self._window(symbol)
+        proposed = self.detectors[symbol].classify(highs, lows, closes)
+        confirmed = self.detectors[symbol].confirm_regime(proposed)
+        self.regimes[symbol] = confirmed
+        self.regime_counts[confirmed.value] = self.regime_counts[confirmed.value] + 1
+        return confirmed
+
+    def process_exits(self, symbol: str, row, now_dt: datetime) -> None:
+        """Advance bar counts and close any positions that hit an exit this bar."""
+        bar_high = float(row["high"])
+        bar_low = float(row["low"])
+        bar_close = float(row["close"])
+
+        surviving: List[Dict] = []
+        for position in self.open_positions[symbol]:
+            position["bars_held"] = position["bars_held"] + 1
+            exit_detail = self._exit_for_position(position, bar_high, bar_low, bar_close)
+            if exit_detail is None:
+                surviving.append(position)
+            else:
+                self._book_exit(symbol, position, exit_detail, now_dt)
+        self.open_positions[symbol] = surviving
+
+    def _exit_for_position(
+        self, position: Dict, bar_high: float, bar_low: float, bar_close: float
+    ) -> Optional[Dict]:
+        """Return the exit detail for a position, or None if it survives the bar.
+
+        Pessimistic: if both the stop and the take-profit fall within the bar's
+        range, the stop is assumed to fill first (worst case).
+        """
+        stop_hit = bar_low <= position["stop_price"]
+        if stop_hit:
+            return {"price": position["stop_price"], "reason": "stop", "maker": False}
+
+        tp_hit = bar_high >= position["target_price"]
+        if tp_hit:
+            return {"price": position["target_price"], "reason": "tp", "maker": True}
+
+        time_hit = position["bars_held"] >= self.mr_cfg.time_stop_bars
+        if time_hit:
+            return {"price": bar_close, "reason": "time_stop", "maker": False}
+
+        return None
+
+    def _book_exit(
+        self, symbol: str, position: Dict, exit_detail: Dict, now_dt: datetime
+    ) -> None:
+        """Apply cash, PnL, and ledger effects of closing a position."""
+        exit_price = exit_detail["price"]
+        if exit_detail["maker"]:
+            fee_rate = self.maker_fee
+        else:
+            fee_rate = self.taker_fee
+
+        size = position["size"]
+        exit_fee = exit_price * size * fee_rate
+        proceeds = exit_price * size - exit_fee
+        total_fees = position["entry_fee"] + exit_fee
+        gross_pnl = (exit_price - position["entry_price"]) * size
+        net_pnl = gross_pnl - total_fees
+
+        self.cash = self.cash + proceeds
+        self.realized = self.realized + net_pnl
+        self.total_fees = self.total_fees + total_fees
+        self.completed_trades = self.completed_trades + 1
+        self.per_symbol[symbol]["trades"] = self.per_symbol[symbol]["trades"] + 1
+        self.per_symbol[symbol]["realized"] = self.per_symbol[symbol]["realized"] + net_pnl
+        self.closed_records.append({"pnl": net_pnl})
+
+        ledger_present = self.ledger is not None and position.get("trade_id") is not None
+        if ledger_present:
+            self.ledger.update_trade_close(
+                trade_id=position["trade_id"],
+                exit_time=now_dt,
+                exit_price=exit_price,
+                exit_reason=exit_detail["reason"],
+                fees_paid=total_fees,
+                pnl=net_pnl,
+            )
+
+    def equity(self) -> float:
+        """Return total equity: cash plus mark-to-market value of open positions."""
+        holdings_value = 0.0
+        for symbol in self.symbols:
+            price = self.last_close[symbol]
+            if price is None:
+                continue
+            size_total = 0.0
+            for position in self.open_positions[symbol]:
+                size_total = size_total + position["size"]
+            holdings_value = holdings_value + size_total * price
+        return self.cash + holdings_value
+
+    def update_drawdown(self, equity: float) -> None:
+        """Update the rolling peak and the worst drawdown seen so far."""
+        is_new_high = equity > self.peak_equity
+        if is_new_high:
+            self.peak_equity = equity
+
+        if self.peak_equity > 0.0:
+            drawdown = (self.peak_equity - equity) / self.peak_equity
+            if drawdown > self.max_drawdown:
+                self.max_drawdown = drawdown
+
+    def try_entry(self, symbol: str, row, now_dt: datetime, equity: float) -> None:
+        """Evaluate gates and the signal, opening a position when all clear."""
+        gates_pass = self._entry_gates_pass(symbol, equity, now_dt)
+        if not gates_pass:
+            return
+
+        highs, lows, closes = self._window(symbol)
+        rsi_value = self._latest_rsi(closes)
+        atr_value = calculate_atr(highs, lows, closes, period=self.mr_cfg.atr_period)
+        signal = generate_mean_reversion_signal(
+            self.regimes[symbol], closes, rsi_value, atr_value, None, self.mr_cfg
+        )
+
+        is_buy = signal.action == "buy"
+        if not is_buy:
+            return
+
+        self._open_position(symbol, signal, closes, atr_value, equity, now_dt)
+
+    def _entry_gates_pass(self, symbol: str, equity: float, now_dt: datetime) -> bool:
+        """Check the regime, circuit breaker, cooldown, and concurrency caps."""
+        regime_is_range = self.regimes[symbol] == MarketRegime.RANGE
+        if not regime_is_range:
+            return False
+
+        breaker_tripped = self.portfolio_risk.check_circuit_breaker(equity, self.peak_equity)
+        if breaker_tripped:
+            self.portfolio_risk.start_cooldown(now_dt)
+            return False
+
+        in_cooldown = self.portfolio_risk.is_in_cooldown(now_dt)
+        if in_cooldown:
+            return False
+
+        total_open = 0
+        for sym in self.symbols:
+            total_open = total_open + len(self.open_positions[sym])
+        under_global_cap = total_open < self.mr_cfg.max_concurrent_positions
+        if not under_global_cap:
+            return False
+
+        under_symbol_cap = len(self.open_positions[symbol]) < self.mr_cfg.max_entries_per_symbol
+        if not under_symbol_cap:
+            return False
+
+        return True
+
+    def _latest_rsi(self, closes: List[float]) -> float:
+        """Return the latest RSI for the window, or a neutral 50 when undefined."""
+        series = pd.Series(closes)
+        rsi_series = rsi(series, period=self.mr_cfg.rsi_period)
+        latest_value = rsi_series.iloc[-1]
+        is_undefined = pd.isna(latest_value)
+        if is_undefined:
+            return 50.0
+        return float(latest_value)
+
+    def _open_position(
+        self,
+        symbol: str,
+        signal,
+        closes: List[float],
+        atr_value: float,
+        equity: float,
+        now_dt: datetime,
+    ) -> None:
+        """Size and open a position, deducting cash and recording to the ledger."""
+        win_rate_estimate, reward_risk_estimate = self.portfolio_risk.blended_kelly_inputs(
+            self.closed_records
+        )
+        kelly_fraction = self.portfolio_risk.quarter_kelly_fraction(
+            win_rate_estimate, reward_risk_estimate
+        )
+
+        no_edge = kelly_fraction <= 0.0
+        if no_edge:
+            return
+
+        current_price = self.last_close[symbol]
+        limit_price = min(signal.limit_price, current_price)
+        size = self.portfolio_risk.position_size(equity, kelly_fraction, limit_price)
+
+        size_too_small = size <= 0.0
+        if size_too_small:
+            return
+
+        entry_fee = limit_price * size * self.maker_fee
+        cost = limit_price * size + entry_fee
+        unaffordable = cost > self.cash
+        if unaffordable:
+            return
+
+        self.cash = self.cash - cost
+        _lower, middle_band, _upper = _bollinger_bands(
+            closes, self.mr_cfg.bb_period, self.mr_cfg.bb_std
+        )
+        stop_price = self.portfolio_risk.atr_stop_price(
+            limit_price, atr_value, self.mr_cfg.atr_stop_multiplier
+        )
+
+        trade_id = self._record_open_to_ledger(
+            symbol, limit_price, size, middle_band, stop_price, now_dt
+        )
+        position = {
+            "entry_price": limit_price,
+            "size": size,
+            "bars_held": 0,
+            "target_price": middle_band,
+            "stop_price": stop_price,
+            "entry_fee": entry_fee,
+            "trade_id": trade_id,
+        }
+        self.open_positions[symbol].append(position)
+        self.buys_placed = self.buys_placed + 1
+        self.per_symbol[symbol]["buys"] = self.per_symbol[symbol]["buys"] + 1
+
+    def _record_open_to_ledger(
+        self,
+        symbol: str,
+        entry_price: float,
+        size: float,
+        target_price: float,
+        stop_price: float,
+        now_dt: datetime,
+    ) -> Optional[int]:
+        """Record an open MR trade to the ledger, returning the trade id or None."""
+        if self.ledger is None:
+            return None
+        return self.ledger.insert_trade_open(
+            symbol=symbol,
+            mode=self.config.mode,
+            entry_time=now_dt,
+            entry_price=entry_price,
+            entry_order_id=f"MR-BT-{self.buys_placed}",
+            size=size,
+            tp_price=target_price,
+            sl_price=stop_price,
+            signal_reasons={"mr_entry": True, "backtest": True},
+            strategy="mr",
+        )
+
+    def tick_time_in_market(self) -> None:
+        """Advance the time-in-market vs time-in-cash counters for one bar."""
+        any_open = False
+        for symbol in self.symbols:
+            if len(self.open_positions[symbol]) > 0:
+                any_open = True
+        if any_open:
+            self.bars_in_market = self.bars_in_market + 1
+        self.bars_total = self.bars_total + 1
+
+    def result(self) -> Dict:
+        """Build the final portfolio result dict."""
+        ending_equity = self.equity()
+        starting_equity = self.config.paper_starting_equity
+
+        total_return_pct = 0.0
+        if starting_equity > 0.0:
+            total_return_pct = (ending_equity - starting_equity) / starting_equity * 100.0
+
+        time_in_market = 0.0
+        if self.bars_total > 0:
+            time_in_market = self.bars_in_market / self.bars_total
+
+        return {
+            "starting_equity": starting_equity,
+            "ending_equity": ending_equity,
+            "total_return_pct": total_return_pct,
+            "max_drawdown": self.max_drawdown,
+            "buys_placed": self.buys_placed,
+            "completed_trades": self.completed_trades,
+            "realized_pnl": self.realized,
+            "total_fees": self.total_fees,
+            "time_in_market_pct": time_in_market,
+            "regime_counts": self.regime_counts,
+            "per_symbol": self.per_symbol,
+        }
+
+
+def _simulate_regime_mr(
+    config: Config,
+    candles_by_symbol: Dict[str, pd.DataFrame],
+    ledger: Optional[Ledger] = None,
+) -> Dict:
+    """Replay the regime-gated mean-reversion engine across symbols in lockstep.
+
+    Args:
+        config: Bot configuration.
+        candles_by_symbol: Mapping of symbol to its entry-timeframe OHLCV frame.
+        ledger: Optional ledger to record simulated trades.
+
+    Returns:
+        The portfolio result dict (equity, drawdown, buys, regime counts, etc.).
+    """
+    portfolio = _MRBacktestPortfolio(config, ledger)
+
+    sorted_candles: Dict[str, pd.DataFrame] = {}
+    for symbol, candles_df in candles_by_symbol.items():
+        portfolio.add_symbol(symbol)
+        sorted_candles[symbol] = candles_df.sort_values("time").reset_index(drop=True)
+
+    rows_by_time = _index_rows_by_time(sorted_candles)
+    timestamps = sorted(rows_by_time.keys())
+
+    for bar_time in timestamps:
+        now_dt = datetime.fromtimestamp(bar_time, tz=timezone.utc)
+        bar_map = rows_by_time[bar_time]
+
+        for symbol in portfolio.symbols:
+            symbol_has_bar = symbol in bar_map
+            if symbol_has_bar:
+                portfolio.ingest_bar(symbol, bar_map[symbol])
+                portfolio.classify(symbol)
+
+        for symbol in portfolio.symbols:
+            symbol_has_bar = symbol in bar_map
+            if symbol_has_bar:
+                portfolio.process_exits(symbol, bar_map[symbol], now_dt)
+
+        equity = portfolio.equity()
+        portfolio.update_drawdown(equity)
+
+        for symbol in portfolio.symbols:
+            symbol_has_bar = symbol in bar_map
+            if symbol_has_bar:
+                portfolio.try_entry(symbol, bar_map[symbol], now_dt, equity)
+
+        portfolio.tick_time_in_market()
+
+    return portfolio.result()
+
+
+# ---------------------------------------------------------------------------
 # Result printing
 # ---------------------------------------------------------------------------
+
+
+def _print_regime_mr_results(console: Console, result: Dict) -> None:
+    """Print per-symbol and portfolio tables for a mean-reversion backtest.
+
+    Args:
+        console: Rich console instance.
+        result: Result dict from _simulate_regime_mr.
+    """
+    per_symbol_table = Table(
+        title="Mean-Reversion Results — per symbol", header_style="bold cyan"
+    )
+    per_symbol_table.add_column("Symbol", style="dim")
+    per_symbol_table.add_column("Buys", justify="right")
+    per_symbol_table.add_column("Trades", justify="right")
+    per_symbol_table.add_column("Realized PnL", justify="right")
+    for symbol, stats in sorted(result["per_symbol"].items()):
+        per_symbol_table.add_row(
+            symbol,
+            str(stats["buys"]),
+            str(stats["trades"]),
+            f"${stats['realized']:+,.2f}",
+        )
+    console.print(per_symbol_table)
+
+    portfolio_table = Table(title="Portfolio Summary", header_style="bold green")
+    portfolio_table.add_column("Metric", style="dim", width=30)
+    portfolio_table.add_column("Value", justify="right")
+    portfolio_table.add_row("Starting Equity", f"${result['starting_equity']:,.2f}")
+    portfolio_table.add_row("Ending Equity", f"${result['ending_equity']:,.2f}")
+    portfolio_table.add_row("Total Return", f"{result['total_return_pct']:+.2f}%")
+    portfolio_table.add_row("Max Drawdown", f"{result['max_drawdown'] * 100:.2f}%")
+    portfolio_table.add_row("Buys Placed", str(result["buys_placed"]))
+    portfolio_table.add_row("Completed Trades", str(result["completed_trades"]))
+    portfolio_table.add_row("Net Realized PnL", f"${result['realized_pnl']:+,.2f}")
+    portfolio_table.add_row("Total Fees", f"${result['total_fees']:,.2f}")
+    portfolio_table.add_row("Time in Market", f"{result['time_in_market_pct'] * 100:.1f}%")
+    regime_counts = result["regime_counts"]
+    portfolio_table.add_row(
+        "Regime bars (R/T/U)",
+        f"{regime_counts['range']}/{regime_counts['trend']}/{regime_counts['uncertain']}",
+    )
+    console.print(portfolio_table)
 
 
 def _print_dca_grid_results(

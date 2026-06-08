@@ -3,6 +3,12 @@
 The Executor class manages the full scalping trade lifecycle: entry → OCO → exit.
 The OCO trailing-stop logic is scalping-only; DCA and Grid orders bypass it via
 the standalone helper methods place_market_buy, place_grid_buy, place_grid_sell.
+
+Order types: this module only ever places limit and stop-limit orders — never
+market orders.  Resting orders (the take-profit) are submitted post_only=True so
+they earn the maker fee; orders that must fill immediately (the marketable entry
+and the emergency flatten) are submitted post_only=False so the exchange does not
+reject them for crossing the spread.
 """
 
 import asyncio
@@ -108,7 +114,8 @@ class Executor:
         )
         self._current_trade_id = trade_id
 
-        entry_order_id = self.exchange.place_limit_buy(symbol, size, entry_price)
+        # Marketable entry must fill, so it is not post-only (taker acceptable).
+        entry_order_id = self.exchange.place_limit_buy(symbol, size, entry_price, post_only=False)
         self._position_open = True
         self.risk_manager.record_trade_open()
 
@@ -134,7 +141,8 @@ class Executor:
         entry_fee = entry_fill["fee"]
         logger.info("Entry filled at %.4f for %s", actual_entry_price, symbol)
 
-        tp_order_id = self.exchange.place_limit_sell(symbol, size, tp_price)
+        # Take-profit rests above the market, so it is post-only to earn the maker fee.
+        tp_order_id = self.exchange.place_limit_sell(symbol, size, tp_price, post_only=True)
         sl_order_id = self.exchange.place_stop_limit_sell(symbol, size, stop_price, sl_limit_price)
 
         trailing_stop_activated = False
@@ -266,7 +274,8 @@ class Executor:
         try:
             market_price = 0.0
             sell_limit = market_price * 0.98
-            self.exchange.place_limit_sell(symbol, size, sell_limit)
+            # Emergency exit must fill, so it is not post-only.
+            self.exchange.place_limit_sell(symbol, size, sell_limit, post_only=False)
             logger.error("Emergency flatten placed for %s size=%s", symbol, size)
         except Exception as exc:
             logger.error("Emergency flatten FAILED for %s: %s", symbol, exc)

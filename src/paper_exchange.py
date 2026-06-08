@@ -120,16 +120,24 @@ class PaperExchange:
         """
         return self._coinbase.get_daily_candles(symbol, days)
 
-    def place_limit_buy(self, symbol: str, base_size: float, limit_price: float) -> str:
+    def place_limit_buy(
+        self,
+        symbol: str,
+        base_size: float,
+        limit_price: float,
+        post_only: bool = True,
+    ) -> str:
         """Record a pending limit buy order.
 
         The order fills when the live bid crosses the limit price on a tick update.
-        Maker fee is applied on fill.
+        Maker fee is applied on fill.  The post_only flag is recorded for parity
+        with the live exchange (paper fills assume maker execution regardless).
 
         Args:
             symbol: Trading pair, e.g. 'BTC-USD'.
             base_size: Quantity to buy in base currency.
             limit_price: Maximum price to pay.
+            post_only: Maker-only flag, stored for parity with live trading.
 
         Returns:
             Simulated order ID string prefixed with 'PAPER-'.
@@ -142,6 +150,7 @@ class PaperExchange:
             "type": "limit",
             "base_size": base_size,
             "limit_price": limit_price,
+            "post_only": post_only,
             "status": "open",
             "filled_size": 0.0,
             "average_filled_price": 0.0,
@@ -157,16 +166,24 @@ class PaperExchange:
         )
         return order_id
 
-    def place_limit_sell(self, symbol: str, base_size: float, limit_price: float) -> str:
+    def place_limit_sell(
+        self,
+        symbol: str,
+        base_size: float,
+        limit_price: float,
+        post_only: bool = True,
+    ) -> str:
         """Record a pending limit sell order.
 
         The order fills when the live ask falls to the limit price on a tick update.
-        Maker fee is applied on fill.
+        Maker fee is applied on fill.  The post_only flag is recorded for parity
+        with the live exchange (paper fills assume maker execution regardless).
 
         Args:
             symbol: Trading pair.
             base_size: Quantity to sell in base currency.
             limit_price: Minimum price to accept.
+            post_only: Maker-only flag, stored for parity with live trading.
 
         Returns:
             Simulated order ID string prefixed with 'PAPER-'.
@@ -179,6 +196,7 @@ class PaperExchange:
             "type": "limit",
             "base_size": base_size,
             "limit_price": limit_price,
+            "post_only": post_only,
             "status": "open",
             "filled_size": 0.0,
             "average_filled_price": 0.0,
