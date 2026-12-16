@@ -8,6 +8,7 @@ low-turnover nature of those strategies.
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Optional
@@ -34,6 +35,7 @@ GRADUATION_METRICS_PATH = Path(__file__).parent.parent / "data" / "graduation_me
 def check_graduation_metrics(
     ledger: Ledger,
     dca_enabled: bool = True,
+    price_fn: Optional[Callable[[str], float]] = None,
 ) -> Tuple[bool, Dict]:
     """Evaluate paper-trading history against live-trading graduation thresholds.
 
@@ -43,7 +45,8 @@ def check_graduation_metrics(
     - At least 100 DCA buys executed (omitted when dca_enabled=False)
     - Max drawdown < 15%
     - No single drawdown event > 25%
-    - Total return after fees > 0%
+    - Total return after fees > 0%, counting unrealized PnL of open paper
+      positions marked to market via price_fn
     - News-feed health (not tracked in ledger — marked as manual check)
 
     The result is written to data/graduation_metrics.json on every call.
@@ -52,6 +55,10 @@ def check_graduation_metrics(
         ledger: Ledger instance to pull paper trades from.
         dca_enabled: When False the DCA-buys criterion is dropped entirely.
             Pass config.strategy.dca.enabled from the caller.
+        price_fn: Callable returning the current price of a symbol.  Used to mark
+            open paper positions to market.  If there are open positions and a
+            price cannot be obtained (no price_fn, or it raises), the return
+            check fails closed.
 
     Returns:
         Tuple of (is_graduated, report_dict).
@@ -67,14 +74,20 @@ def check_graduation_metrics(
     dca_buy_count = len(dca_trades)
     current_max_drawdown = max_drawdown(completed_trades)
     max_single_dd = _compute_max_single_drawdown(ledger)
-    net_return = total_return(completed_trades)
+    realized_return = total_return(completed_trades)
+    open_trades = [
+        t for t in paper_trades
+        if t.get("pnl") is None and t.get("exit_time") is None
+    ]
+    unrealized_pnl, unpriced_symbols = _compute_unrealized_pnl(open_trades, price_fn)
+    net_return = realized_return + unrealized_pnl
 
     days_passed = days_elapsed >= DAYS_ELAPSED_THRESHOLD
     cycles_passed = completed_cycles >= GRID_CYCLES_THRESHOLD
     dca_passed = dca_buy_count >= DCA_BUYS_THRESHOLD
     drawdown_passed = current_max_drawdown <= MAX_DRAWDOWN_THRESHOLD
     single_dd_passed = max_single_dd <= MAX_SINGLE_DRAWDOWN_THRESHOLD
-    return_passed = net_return >= MIN_TOTAL_RETURN
+    return_passed = net_return >= MIN_TOTAL_RETURN and len(unpriced_symbols) == 0
 
     calib_symbols = ledger.get_calibration_symbols_with_data(days=DAYS_ELAPSED_THRESHOLD)
     calib_per_symbol: Dict = {}
@@ -161,11 +174,23 @@ def check_graduation_metrics(
         "passed": single_dd_passed,
         "note": "Worst single drawdown event — must stay below 25%",
     }
+    return_note = (
+        "Realized PnL after fees plus unrealized PnL of open positions at current "
+        "prices — break-even or better qualifies"
+    )
+    if len(unpriced_symbols) > 0:
+        return_note = (
+            "FAILS CLOSED — no current price for open positions in "
+            f"{', '.join(unpriced_symbols)}, so unrealized PnL cannot be counted"
+        )
     criteria["total_return"] = {
         "current_value": round(net_return, 4),
         "threshold": MIN_TOTAL_RETURN,
         "passed": return_passed,
-        "note": "Net realized PnL after fees — any positive value qualifies",
+        "realized_pnl": round(realized_return, 4),
+        "unrealized_pnl": round(unrealized_pnl, 4),
+        "open_positions": len(open_trades),
+        "note": return_note,
     }
     criteria["calibration_health"] = {
         "current_value": calib_per_symbol,
@@ -191,6 +216,44 @@ def check_graduation_metrics(
         json.dump(report, metrics_file, indent=2)
 
     return is_graduated, report
+
+
+def _compute_unrealized_pnl(
+    open_trades: List[Dict],
+    price_fn: Optional[Callable[[str], float]],
+) -> Tuple[float, List[str]]:
+    """Mark open positions to market.
+
+    Args:
+        open_trades: Trades with no exit (pnl is None).
+        price_fn: Callable returning the current price of a symbol, or None.
+
+    Returns:
+        Tuple of (unrealized_pnl, symbols_without_a_price).
+    """
+    prices: Dict[str, float] = {}
+    unpriced: List[str] = []
+    unrealized = 0.0
+    for trade in open_trades:
+        symbol = trade.get("symbol", "unknown")
+        entry_price = trade.get("entry_price")
+        size = trade.get("size")
+        if entry_price is None or size is None:
+            continue
+        if symbol in unpriced:
+            continue
+        if symbol not in prices:
+            if price_fn is None:
+                unpriced.append(symbol)
+                continue
+            try:
+                prices[symbol] = float(price_fn(symbol))
+            except Exception:
+                unpriced.append(symbol)
+                continue
+        position_pnl = (prices[symbol] - float(entry_price)) * float(size)
+        unrealized = unrealized + position_pnl
+    return float(unrealized), unpriced
 
 
 def _compute_days_elapsed(trades: List[Dict]) -> int:
@@ -224,7 +287,7 @@ def _compute_days_elapsed(trades: List[Dict]) -> int:
 
 
 def _compute_max_single_drawdown(ledger: Ledger) -> float:
-    """Compute the worst single-day drawdown from the daily_equity table.
+    """Compute the worst peak-to-trough drawdown from the daily_equity table.
 
     Iterates daily equity snapshots to find the deepest trough relative to
     the running peak at that point in time.
@@ -236,13 +299,19 @@ def _compute_max_single_drawdown(ledger: Ledger) -> float:
         Worst single drawdown fraction from 0.0 (none) to 1.0 (total loss).
     """
     equity_rows = _get_daily_equity_rows(ledger)
-    if len(equity_rows) < 2:
+    if len(equity_rows) == 0:
         return 0.0
 
+    # Each row contributes its starting and ending (mark-to-market) equity, so a
+    # loss inside a single day is visible even when only one row exists.
     equity_values = []
     for row in equity_rows:
-        ending = row.get("ending_equity") or row.get("starting_equity") or 0.0
-        equity_values.append(float(ending))
+        starting = row.get("starting_equity")
+        if starting is not None:
+            equity_values.append(float(starting))
+        ending = row.get("ending_equity")
+        if ending is not None:
+            equity_values.append(float(ending))
 
     peak_val = 0.0
     max_single_dd = 0.0

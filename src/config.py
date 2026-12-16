@@ -1,5 +1,6 @@
 """Loads environment variables and config.yaml into a Config dataclass."""
 
+import logging
 import os
 from dataclasses import dataclass
 from dataclasses import field
@@ -8,6 +9,13 @@ from typing import List
 
 import yaml
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
+# Grid keys that older config.yaml files carried but no code ever implemented.
+# They are ignored (with a warning) so a stale config cannot imply a stop-loss
+# that does not exist.
+_REMOVED_GRID_KEYS = ["stop_loss_pct", "trailing_activation_pct", "trailing_distance_pct"]
 
 
 @dataclass
@@ -54,9 +62,6 @@ class GridConfig:
     # Ratio = (current_price - bb_lower) / band_width; halt when ratio < threshold (e.g. < -1.0).
     extension_halt_threshold: float = -1.0
     extension_resume_hours: int = 6
-    stop_loss_pct: float = 0.020
-    trailing_activation_pct: float = 0.010
-    trailing_distance_pct: float = 0.007
 
 
 @dataclass
@@ -66,6 +71,26 @@ class StrategyRiskConfig:
     total_drawdown_halt_pct: float
     max_grid_buys_per_day: int
     per_ticker_exposure_cap_pct: float
+
+
+@dataclass
+class LiveConfig:
+    """Hard limits that apply only when mode is 'live'.
+
+    max_notional_usd: ceiling on total live capital the bot may have deployed
+        (market value of held grid/DCA coins + resting buy orders + the new order).
+        Checked before every live buy.  Grid sizing is also capped at this value.
+    capital_allocation_pct: fraction of the real account equity (USD + held grid
+        coins, marked to market) that grid sizing may use in live mode.
+    """
+
+    max_notional_usd: float = 100.0
+    capital_allocation_pct: float = 1.0
+
+
+def _default_live_config() -> LiveConfig:
+    """Return the conservative default live limits."""
+    return LiveConfig(max_notional_usd=100.0, capital_allocation_pct=1.0)
 
 
 @dataclass
@@ -114,9 +139,6 @@ def _default_strategy_config() -> StrategyConfig:
             resume_after_clear_hours=4,
             extension_halt_threshold=-1.0,
             extension_resume_hours=6,
-            stop_loss_pct=0.020,
-            trailing_activation_pct=0.010,
-            trailing_distance_pct=0.007,
         ),
         risk=StrategyRiskConfig(
             total_drawdown_halt_pct=0.20,
@@ -155,6 +177,7 @@ class Config:
     orderbook_imbalance_threshold: float = 0.55
     orderbook_depth: int = 5
     strategy: StrategyConfig = field(default_factory=_default_strategy_config)
+    live: LiveConfig = field(default_factory=_default_live_config)
 
 
 def load_config(args=None) -> "Config":
@@ -210,6 +233,7 @@ def load_config(args=None) -> "Config":
     orderbook_depth = int(yaml_data.get("orderbook_depth", 5))
 
     strategy = _parse_strategy_config(yaml_data)
+    live = _parse_live_config(yaml_data)
 
     config = Config(
         mode=mode,
@@ -236,8 +260,43 @@ def load_config(args=None) -> "Config":
         orderbook_imbalance_threshold=orderbook_imbalance_threshold,
         orderbook_depth=orderbook_depth,
         strategy=strategy,
+        live=live,
     )
     return config
+
+
+def _parse_live_config(yaml_data: dict) -> LiveConfig:
+    """Parse the optional top-level `live:` block of config.yaml.
+
+    Args:
+        yaml_data: Parsed config.yaml content.
+
+    Returns:
+        Populated LiveConfig.
+
+    Raises:
+        ValueError: If a limit is not a positive number / valid fraction.
+    """
+    live_data = yaml_data.get("live", {})
+    if live_data is None:
+        live_data = {}
+    max_notional_usd = float(live_data.get("max_notional_usd", 100.0))
+    capital_allocation_pct = float(live_data.get("capital_allocation_pct", 1.0))
+
+    if max_notional_usd <= 0.0:
+        raise ValueError(
+            f"live.max_notional_usd must be > 0 (got {max_notional_usd}). Check config.yaml."
+        )
+    allocation_valid = capital_allocation_pct > 0.0 and capital_allocation_pct <= 1.0
+    if not allocation_valid:
+        raise ValueError(
+            f"live.capital_allocation_pct must be in (0, 1] (got {capital_allocation_pct}). "
+            "Check config.yaml."
+        )
+    return LiveConfig(
+        max_notional_usd=max_notional_usd,
+        capital_allocation_pct=capital_allocation_pct,
+    )
 
 
 def _parse_strategy_config(yaml_data: dict) -> StrategyConfig:
@@ -301,10 +360,15 @@ def _parse_strategy_config(yaml_data: dict) -> StrategyConfig:
         resume_after_clear_hours=int(grid_data.get("resume_after_clear_hours", 4)),
         extension_halt_threshold=float(grid_data.get("extension_halt_threshold", -1.0)),
         extension_resume_hours=int(grid_data.get("extension_resume_hours", 6)),
-        stop_loss_pct=float(grid_data.get("stop_loss_pct", 0.020)),
-        trailing_activation_pct=float(grid_data.get("trailing_activation_pct", 0.010)),
-        trailing_distance_pct=float(grid_data.get("trailing_distance_pct", 0.007)),
     )
+
+    for removed_key in _REMOVED_GRID_KEYS:
+        if removed_key in grid_data:
+            logger.warning(
+                "config.yaml strategy.grid.%s is not implemented by the grid strategy "
+                "and is ignored. Remove it from config.yaml.",
+                removed_key,
+            )
 
     risk_data = strategy_data.get("risk", {})
     risk = StrategyRiskConfig(

@@ -78,6 +78,7 @@ class GridStrategy:
         ledger: Ledger,
         notifier: Notifier,
         range_calibrator: RangeCalibrator,
+        risk_guard=None,
     ) -> None:
         """Initialise an independent SingleGridState for each configured symbol.
 
@@ -88,7 +89,14 @@ class GridStrategy:
             ledger: Ledger for recording fills and calibrations.
             notifier: Notifier for Discord alerts.
             range_calibrator: RangeCalibrator for daily BB range computation.
+            risk_guard: DcaGridRiskGuard checked before every buy.  Required in
+                live mode; optional for paper so unit tests can omit it.
+
+        Raises:
+            ValueError: If mode is live and no risk_guard is supplied.
         """
+        if config.mode == "live" and risk_guard is None:
+            raise ValueError("GridStrategy refuses to run in live mode without a risk guard")
         self.config = config
         self.grid_config: GridConfig = config.strategy.grid
         self.exchange = exchange
@@ -96,6 +104,9 @@ class GridStrategy:
         self.ledger = ledger
         self.notifier = notifier
         self.range_calibrator = range_calibrator
+        self.risk_guard = risk_guard
+        # True while resting buys are cancelled because of a risk block.
+        self._buys_cancelled_for_risk = False
 
         self.grids: Dict[str, SingleGridState] = {}
         for sym_alloc in self.grid_config.symbols:
@@ -104,6 +115,108 @@ class GridStrategy:
                 allocation_pct=sym_alloc.allocation_pct,
             )
 
+        if self.risk_guard is not None:
+            self.risk_guard.register_resting_buy_provider(self.get_resting_buy_notional)
+
+    def _grid_capital(self) -> float:
+        """Capital the grid sizes orders from (real balance in live mode).
+
+        Returns:
+            USD capital; paper_starting_equity when no risk guard is attached.
+        """
+        if self.risk_guard is None:
+            return float(self.config.paper_starting_equity)
+        return self.risk_guard.grid_capital()
+
+    def get_resting_buy_notional(self) -> Dict[str, float]:
+        """Return {symbol: USD notional of this strategy's resting buy orders}."""
+        result: Dict[str, float] = {}
+        for symbol, state in self.grids.items():
+            total = 0.0
+            for meta in state.active_orders.values():
+                if meta["side"] == "buy":
+                    total = total + meta["price"] * meta["size"]
+            result[symbol] = total
+        return result
+
+    def _check_buy_risk(self, symbol: str, order_notional: float) -> Tuple[bool, str]:
+        """Ask the risk guard whether a grid buy may be placed.
+
+        Args:
+            symbol: Trading pair.
+            order_notional: USD value of the proposed order.
+
+        Returns:
+            Tuple of (allowed, reason).  Always allowed without a guard.
+        """
+        if self.risk_guard is None:
+            return True, "no risk guard attached"
+        return self.risk_guard.check_buy(symbol, order_notional, is_grid=True)
+
+    async def enforce_risk_blocks(self) -> None:
+        """Cancel resting buys while a risk block is active; restore them after.
+
+        A drawdown halt is latched, so its buys never come back.  A daily-cap block
+        clears at the UTC day rollover, after which every symbol is recalibrated
+        so its buy ladder is re-placed.
+        """
+        if self.risk_guard is None:
+            return
+        blocked, reason = self.risk_guard.buys_blocked()
+        if blocked:
+            has_resting_buys = False
+            for state in self.grids.values():
+                if len(state.buy_orders) > 0:
+                    has_resting_buys = True
+            if has_resting_buys:
+                logger.warning("Cancelling all resting grid buys — %s", reason)
+                for symbol in list(self.grids.keys()):
+                    await self._cancel_all_buy_orders(symbol)
+                if not self._buys_cancelled_for_risk:
+                    await self.notifier.notify_circuit_breaker(
+                        f"Grid buys suspended and resting buys cancelled: {reason}"
+                    )
+            self._buys_cancelled_for_risk = True
+            return
+
+        if self._buys_cancelled_for_risk:
+            self._buys_cancelled_for_risk = False
+            logger.info("Risk block cleared — re-placing grid buy ladders")
+            await self.notifier.notify_info("Grid buys resumed — daily risk limits reset")
+            for symbol in list(self.grids.keys()):
+                await self.recalibrate(symbol)
+
+    def cancel_all_resting_orders(self) -> List[str]:
+        """Cancel every resting buy and sell this strategy placed (shutdown path).
+
+        Returns:
+            Descriptions of orders that could NOT be cancelled (empty on success).
+        """
+        cancel_fn = getattr(self.exchange, "cancel_order", None)
+        not_cancelled: List[str] = []
+        for symbol, state in self.grids.items():
+            for order_id, meta in list(state.active_orders.items()):
+                description = (
+                    f"{symbol} {meta['side']} {meta['size']:.8f} @ {meta['price']:.4f} "
+                    f"(order_id={order_id})"
+                )
+                if cancel_fn is None:
+                    not_cancelled.append(description)
+                    continue
+                try:
+                    cancelled = cancel_fn(order_id)
+                except Exception as exc:
+                    logger.error("Shutdown: failed to cancel %s: %s", description, exc)
+                    not_cancelled.append(description)
+                    continue
+                if cancelled is False:
+                    not_cancelled.append(description)
+                    continue
+                logger.info("Shutdown: cancelled %s", description)
+                state.active_orders.pop(order_id, None)
+            state.buy_orders = {}
+            state.sell_orders = {}
+        return not_cancelled
     async def run(self) -> None:
         """Main loop — calibrates all symbols then polls for fills and recalibration.
 
@@ -130,7 +243,7 @@ class GridStrategy:
             entry: Dict = {
                 "symbol": symbol,
                 "allocation_pct": state.allocation_pct,
-                "equity": state.allocation_pct * self.config.paper_starting_equity,
+                "equity": state.allocation_pct * self._grid_capital(),
                 "active_buys": len(state.buy_orders),
             }
             if state.current_range is not None:
@@ -173,6 +286,7 @@ class GridStrategy:
                     halt_state_prev[symbol] = is_halted_now
 
                 await self._check_for_fills()
+                await self.enforce_risk_blocks()
                 await self._check_daily_recalibration()
         except asyncio.CancelledError:
             logger.info("Grid strategy cancelled cleanly")
@@ -225,9 +339,12 @@ class GridStrategy:
                 )
                 return
 
+        if self.risk_guard is not None:
+            await self.risk_guard.refresh()
+
         levels = self.grid_config.levels
         spacing = self.grid_config.spacing_pct
-        symbol_equity = state.allocation_pct * self.config.paper_starting_equity
+        symbol_equity = state.allocation_pct * self._grid_capital()
         per_level_dollars = _compute_per_level_dollars(
             equity=symbol_equity,
             levels=levels,
@@ -297,6 +414,12 @@ class GridStrategy:
             if buy_ok:
                 base_size = per_level_dollars / level_price
                 base_size = math.floor(base_size * 1e8) / 1e8
+                risk_ok, risk_reason = self._check_buy_risk(symbol, base_size * level_price)
+                if not risk_ok:
+                    logger.warning(
+                        "Level %d: %s SKIP — risk: %s", i, symbol, risk_reason
+                    )
+                    continue
                 order_id = self.exchange.place_limit_buy(symbol, base_size, level_price)
                 state.buy_orders[i] = order_id
                 state.active_orders[order_id] = {
@@ -347,6 +470,9 @@ class GridStrategy:
         level = order_meta["level"]
         buy_price = order_meta["price"]
         base_size = order_meta["size"]
+
+        if self.risk_guard is not None:
+            self.risk_guard.record_grid_buy_fill()
 
         fill_time = datetime.now(tz=timezone.utc)
         buy_fee = buy_price * base_size * self.config.paper_taker_fee_pct
@@ -417,6 +543,8 @@ class GridStrategy:
         state.realized_pnl = state.realized_pnl + net_pnl
         state.total_fees = state.total_fees + total_fees
         state.completed_cycles = state.completed_cycles + 1
+        if self.risk_guard is not None:
+            self.risk_guard.record_cycle_pnl(net_pnl)
 
         fill_time = datetime.now(tz=timezone.utc)
         if buy_trade_id is not None:
@@ -453,7 +581,7 @@ class GridStrategy:
 
         buy_ok, buy_reason = self._is_sentiment_clear(symbol)
         if buy_ok:
-            symbol_equity = state.allocation_pct * self.config.paper_starting_equity
+            symbol_equity = state.allocation_pct * self._grid_capital()
             per_level_dollars = _compute_per_level_dollars(
                 equity=symbol_equity,
                 levels=self.grid_config.levels,
@@ -461,6 +589,12 @@ class GridStrategy:
             rebuy_price = buy_price
             rebuy_size = per_level_dollars / rebuy_price
             rebuy_size = math.floor(rebuy_size * 1e8) / 1e8
+            risk_ok, risk_reason = self._check_buy_risk(symbol, rebuy_size * rebuy_price)
+            if not risk_ok:
+                logger.warning(
+                    "Rebuy at level %d skipped — risk (%s): %s", level, symbol, risk_reason
+                )
+                return
             rebuy_order_id = self.exchange.place_limit_buy(symbol, rebuy_size, rebuy_price)
             state.buy_orders[level] = rebuy_order_id
             state.active_orders[rebuy_order_id] = {

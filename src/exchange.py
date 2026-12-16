@@ -56,6 +56,38 @@ class CoinbaseExchange:
                 return float(available)
         return 0.0
 
+    def get_total_balances(self) -> Dict[str, float]:
+        """Return {currency: available + hold} for every account in one call.
+
+        Returns:
+            Dict keyed by currency code.
+        """
+        response = self._call_with_retry(lambda: self._client.get_accounts())
+        balances: Dict[str, float] = {}
+        for account in response.accounts:
+            available = float(account.available_balance.value)
+            hold_value = 0.0
+            hold = getattr(account, "hold", None)
+            if hold is not None:
+                hold_value = float(hold.value)
+            previous = balances.get(account.currency, 0.0)
+            balances[account.currency] = previous + available + hold_value
+        return balances
+
+    def get_latest_price(self, symbol: str) -> float:
+        """Return the current price for a symbol (bid/ask mid via the ticker).
+
+        The grid strategy and heartbeat call get_latest_price on whichever
+        exchange they are given, so the live wrapper must provide it.
+
+        Args:
+            symbol: Trading pair.
+
+        Returns:
+            Mid-price as float.
+        """
+        return self.get_ticker_price(symbol)
+
     def get_orderbook(self, symbol: str, depth: int = 10) -> Dict:
         """Return the top N levels of the order book for a symbol.
 
@@ -340,7 +372,9 @@ class CoinbaseExchange:
             lambda: self._client.get_order(order_id=order_id)
         )
         order = response.order
-        status = order.status
+        # Coinbase reports upper-case statuses ("FILLED"); callers compare
+        # against the lower-case values PaperExchange uses.
+        status = str(order.status).lower()
         filled_size = float(order.filled_size) if order.filled_size else 0.0
         avg_price = float(order.average_filled_price) if order.average_filled_price else 0.0
         fee = float(order.total_fees) if order.total_fees else 0.0

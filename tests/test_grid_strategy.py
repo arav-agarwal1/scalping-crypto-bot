@@ -81,9 +81,6 @@ def _make_config(**overrides) -> Config:
             resume_after_clear_hours=4,
             extension_halt_threshold=-1.0,
             extension_resume_hours=6,
-            stop_loss_pct=0.020,
-            trailing_activation_pct=0.010,
-            trailing_distance_pct=0.007,
         ),
         risk=StrategyRiskConfig(
             total_drawdown_halt_pct=0.20,

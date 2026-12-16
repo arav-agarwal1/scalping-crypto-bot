@@ -36,6 +36,7 @@ class DCAStrategy:
         news_feed,
         ledger: Ledger,
         notifier: Notifier,
+        risk_guard=None,
     ) -> None:
         """Initialize the DCA strategy.
 
@@ -47,13 +48,21 @@ class DCAStrategy:
             news_feed: NewsFeed instance for sentiment gating.
             ledger: Ledger for recording every buy.
             notifier: Notifier for Discord alerts on pause/resume events.
+            risk_guard: DcaGridRiskGuard checked before every buy (drawdown halt,
+                live notional cap).  Required in live mode.
+
+        Raises:
+            ValueError: If mode is live and no risk_guard is supplied.
         """
+        if config.mode == "live" and risk_guard is None:
+            raise ValueError("DCAStrategy refuses to run in live mode without a risk guard")
         self.config = config
         self.dca_config: DCAConfig = config.strategy.dca
         self.exchange = exchange
         self.news_feed = news_feed
         self.ledger = ledger
         self.notifier = notifier
+        self.risk_guard = risk_guard
 
         self._total_invested: float = 0.0
         self._total_base_bought: float = 0.0
@@ -111,6 +120,14 @@ class DCAStrategy:
             self._last_pause_time = None
             logger.info("DCA resumed for %s", symbol)
             await self.notifier.notify_info(f"DCA resumed — {symbol}: {reason}")
+
+        if self.risk_guard is not None:
+            risk_ok, risk_reason = self.risk_guard.check_buy(
+                symbol, dollar_amount, is_grid=False
+            )
+            if not risk_ok:
+                logger.warning("DCA buy skipped for %s — risk: %s", symbol, risk_reason)
+                return
 
         try:
             fill_price, base_bought, fee = self.exchange.market_buy(symbol, dollar_amount)

@@ -178,6 +178,18 @@ class RiskManager:
         """Increment the daily grid buy counter."""
         self.grid_buys_today = self.grid_buys_today + 1
 
+    def record_realized_pnl(self, pnl: float) -> None:
+        """Add a closed DCA/grid cycle's net PnL to today's totals.
+
+        Unlike record_trade_close this does not touch the scalping
+        open-position counter or loss cooldown.
+
+        Args:
+            pnl: Net realized profit or loss of the completed cycle.
+        """
+        self.realized_pnl_today = self.realized_pnl_today + pnl
+        self.trades_today = self.trades_today + 1
+
     def check_total_drawdown_halt(self, current_equity: float) -> Tuple[bool, str]:
         """Check whether the all-time drawdown circuit breaker should fire.
 

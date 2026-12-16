@@ -108,7 +108,9 @@ class TestGraduationBarely:
         ledger = _make_ledger(tmp_path)
         _insert_dca_trades(ledger, count=100, days_span=35)
         _insert_grid_cycles(ledger, count=50, days_span=35, pnl_per_cycle=0.5)
-        is_graduated, report = check_graduation_metrics(ledger)
+        is_graduated, report = check_graduation_metrics(
+            ledger, price_fn=lambda symbol: 50000.0
+        )
         assert is_graduated is True, f"Expected graduation, report={report}"
 
     def test_only_99_trades_fails_count(self, tmp_path):

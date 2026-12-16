@@ -81,6 +81,13 @@ def _insert_grid_cycles(
         )
 
 
+def _flat_price(symbol: str) -> float:
+    """Current price equal to the fixtures' entry prices (zero unrealized PnL)."""
+    if symbol == "BTC-USD":
+        return 50000.0
+    return 2000.0
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -110,7 +117,7 @@ class TestGraduationAllCriteriaMet:
         ledger = _make_ledger(tmp_path)
         _insert_dca_trades(ledger, count=100, days_span=35)
         _insert_grid_cycles(ledger, count=50, days_span=35, pnl_per_cycle=0.5)
-        is_graduated, report = check_graduation_metrics(ledger)
+        is_graduated, report = check_graduation_metrics(ledger, price_fn=_flat_price)
         assert is_graduated is True
 
     def test_report_has_all_required_criterion_keys(self, tmp_path):

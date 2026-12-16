@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import logging.handlers
+import os
 import signal
 import sys
 from datetime import datetime
@@ -31,6 +32,7 @@ from src.notifier import Notifier
 from src.paper_exchange import PaperExchange
 from src.range_calibrator import RangeCalibrator
 from src.risk import RiskManager
+from src.risk_guard import DcaGridRiskGuard
 
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s — %(message)s"
 _LOGS_DIR = Path(__file__).parent / "logs"
@@ -65,6 +67,7 @@ console = Console()
 
 _LOOP_INTERVAL_SECONDS = 5.0
 _LEDGER_PATH = "data/trades.db"
+_LIVE_RISK_ENV_VAR = "I_UNDERSTAND_LIVE_RISK"
 
 
 def parse_args() -> argparse.Namespace:
@@ -108,18 +111,89 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print current metrics and graduation status without trading",
     )
+    parser.add_argument(
+        "--i-understand-live-risk",
+        dest="i_understand_live_risk",
+        action="store_true",
+        help=(
+            "Required (or env I_UNDERSTAND_LIVE_RISK=yes) to run in live mode: "
+            "confirms you accept that real money will be traded"
+        ),
+    )
     return parser.parse_args()
 
 
-def print_report(ledger: Ledger, console: Console, dca_enabled: bool = True) -> None:
+def live_risk_acknowledged(flag_given: bool, environ=None) -> bool:
+    """Return True if the operator explicitly accepted live-trading risk.
+
+    Args:
+        flag_given: Whether --i-understand-live-risk was passed.
+        environ: Environment mapping (defaults to os.environ).
+
+    Returns:
+        True when the flag is set or I_UNDERSTAND_LIVE_RISK=yes.
+    """
+    if flag_given:
+        return True
+    if environ is None:
+        environ = os.environ
+    env_value = str(environ.get(_LIVE_RISK_ENV_VAR, "")).strip().lower()
+    return env_value == "yes"
+
+
+def require_live_risk_acknowledgement(mode: str, flag_given: bool, environ=None) -> None:
+    """Exit with a clear message if live mode was requested without acknowledgement.
+
+    Args:
+        mode: Resolved trading mode.
+        flag_given: Whether --i-understand-live-risk was passed.
+        environ: Environment mapping (defaults to os.environ).
+    """
+    if mode != "live":
+        return
+    if live_risk_acknowledged(flag_given, environ):
+        return
+    console.print("[bold red]Live mode places REAL orders with REAL money.[/bold red]")
+    console.print(
+        "Refusing to start. Re-run with --i-understand-live-risk "
+        f"(or set {_LIVE_RISK_ENV_VAR}=yes) once you have read the README live-trading warning."
+    )
+    sys.exit(2)
+
+
+def make_price_fn(config):
+    """Build a price lookup used to mark open paper positions to market.
+
+    Returns a callable that raises on failure; graduation treats a failure as
+    "no price" and fails the return check closed.
+    """
+    holder = {}
+
+    def _price(symbol: str) -> float:
+        if "exchange" not in holder:
+            holder["exchange"] = CoinbaseExchange(config)
+        return holder["exchange"].get_ticker_price(symbol)
+
+    return _price
+
+
+def print_report(
+    ledger: Ledger,
+    console: Console,
+    dca_enabled: bool = True,
+    price_fn=None,
+) -> None:
     """Print a human-readable report of current paper-trading metrics.
 
     Args:
         ledger: Ledger to read trades from.
         console: Rich console for output.
         dca_enabled: Whether DCA is active (controls which graduation criteria appear).
+        price_fn: Price lookup used to mark open positions to market.
     """
-    is_graduated, report = check_graduation_metrics(ledger, dca_enabled=dca_enabled)
+    is_graduated, report = check_graduation_metrics(
+        ledger, dca_enabled=dca_enabled, price_fn=price_fn
+    )
     criteria = report.get("criteria", {})
 
     table = Table(
@@ -318,29 +392,53 @@ async def run_dca_grid_loop(config, ledger: Ledger) -> None:
     else:
         exchange = PaperExchange(config)
 
-    starting_equity = exchange.get_balance("USD")
+    guarded_symbols = []
+    if config.strategy.grid.enabled:
+        for sym_alloc in config.strategy.grid.symbols:
+            guarded_symbols.append(sym_alloc.symbol)
+    if config.strategy.dca.enabled:
+        guarded_symbols.append(config.strategy.dca.symbol)
+    risk_guard = DcaGridRiskGuard(config, exchange, ledger, notifier, guarded_symbols)
+    starting_equity = risk_guard.latest_equity
 
     await news_feed.start()
     await asyncio.sleep(2.0)
 
     console.print(f"\n[bold green]{config.mode.upper()} DCA+Grid mode started.[/bold green]")
-    console.print(f"Starting equity: ${starting_equity:,.2f}\n")
+    console.print(f"Starting equity (mark-to-market): ${starting_equity:,.2f}")
+    if config.mode == "live":
+        console.print(
+            f"Live notional cap: ${config.live.max_notional_usd:,.2f}  "
+            f"grid capital: ${risk_guard.grid_capital():,.2f}"
+        )
+    console.print("")
 
     strategy_coroutines = []
 
     dca_enabled = config.strategy.dca.enabled
     if dca_enabled:
-        dca_strategy = DCAStrategy(config, exchange, news_feed, ledger, notifier)
+        dca_strategy = DCAStrategy(
+            config, exchange, news_feed, ledger, notifier, risk_guard=risk_guard
+        )
         strategy_coroutines.append(dca_strategy.run())
         console.print(
             f"[dim]DCA: {config.strategy.dca.symbol} "
             f"${config.strategy.dca.dollar_amount} every {config.strategy.dca.interval_hours}h[/dim]"
         )
 
+    grid_strategy = None
     grid_enabled = config.strategy.grid.enabled
     if grid_enabled:
         range_calibrator = RangeCalibrator(config, exchange)
-        grid_strategy = GridStrategy(config, exchange, news_feed, ledger, notifier, range_calibrator)
+        grid_strategy = GridStrategy(
+            config,
+            exchange,
+            news_feed,
+            ledger,
+            notifier,
+            range_calibrator,
+            risk_guard=risk_guard,
+        )
         strategy_coroutines.append(grid_strategy.run())
         for sym_alloc in config.strategy.grid.symbols:
             console.print(
@@ -363,13 +461,44 @@ async def run_dca_grid_loop(config, ledger: Ledger) -> None:
         await news_feed.stop()
         return
 
+    strategy_coroutines.append(risk_guard.run())
+
     try:
         await asyncio.gather(*strategy_coroutines)
     except asyncio.CancelledError:
         logger.info("DCA+Grid strategies cancelled — shutting down")
     finally:
+        shutdown_grid_orders(grid_strategy)
+        risk_guard.record_final_snapshot()
         await news_feed.stop()
-        console.print("[bold]DCA+Grid bot shut down cleanly.[/bold]")
+        console.print("[bold]DCA+Grid bot shut down.[/bold]")
+
+
+def shutdown_grid_orders(grid_strategy) -> None:
+    """Cancel the grid's resting orders on shutdown and report any left behind.
+
+    Args:
+        grid_strategy: The running GridStrategy, or None if the grid is disabled.
+    """
+    if grid_strategy is None:
+        return
+    left_open = grid_strategy.cancel_all_resting_orders()
+    if len(left_open) == 0:
+        logger.info("Shutdown: all resting grid orders cancelled")
+        console.print("Shutdown: all resting grid orders cancelled.")
+        return
+    logger.warning(
+        "Shutdown: %d resting order(s) could NOT be cancelled — check the exchange "
+        "manually:\n  %s",
+        len(left_open),
+        "\n  ".join(left_open),
+    )
+    console.print(
+        f"[bold red]{len(left_open)} resting order(s) could not be cancelled — "
+        "check your exchange account:[/bold red]"
+    )
+    for description in left_open:
+        console.print(f"  {description}")
 
 
 async def run_trading_loop(config, ledger: Ledger) -> None:
@@ -506,11 +635,15 @@ def main() -> None:
     dca_enabled = config.strategy.dca.enabled
 
     if args.report:
-        print_report(ledger, console, dca_enabled=dca_enabled)
+        print_report(ledger, console, dca_enabled=dca_enabled, price_fn=make_price_fn(config))
         return
 
+    require_live_risk_acknowledgement(config.mode, args.i_understand_live_risk)
+
     if config.mode == "live":
-        is_graduated, report = check_graduation_metrics(ledger, dca_enabled=dca_enabled)
+        is_graduated, report = check_graduation_metrics(
+            ledger, dca_enabled=dca_enabled, price_fn=make_price_fn(config)
+        )
         if not is_graduated:
             print_graduation_report(report)
             console.print(

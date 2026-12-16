@@ -70,11 +70,24 @@ strategy:
     resume_after_clear_hours: 4
     extension_halt_threshold: -1.0
     extension_resume_hours: 6
-    stop_loss_pct: 0.020
-    trailing_activation_pct: 0.010
-    trailing_distance_pct: 0.007
 
+  # Enforced by the paper/live dca_grid loop before every buy.
   risk:
+    # Halt all new buys (and cancel resting grid buys) once mark-to-market equity
+    # falls this far below its session peak.  Latched until the bot is restarted.
     total_drawdown_halt_pct: 0.20
+    # Max grid buy FILLS per UTC day; reaching it cancels resting grid buys until
+    # the next UTC day.
     max_grid_buys_per_day: 30
+    # Max fraction of grid capital that one ticker may hold (holdings at market
+    # value + resting buys + the new order).
     per_ticker_exposure_cap_pct: 0.80
+
+# Live-mode-only hard limits.
+live:
+  # Hard cap on total live capital deployed (held grid/DCA coins at market value
+  # + resting buy orders + the new order).  Checked before every live buy, and
+  # grid sizing never exceeds it.  Raise deliberately.
+  max_notional_usd: 100.0
+  # Fraction of the real account equity (USD + held grid coins) grid sizing uses.
+  capital_allocation_pct: 1.0
