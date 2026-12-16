@@ -129,3 +129,7 @@ python run.py --report
 ## Risk Warning
 
 > This is software for educational and personal experimentation. Crypto trading involves substantial risk including total loss of capital. Past performance (including paper trading) does not predict future results. The graduation gate raises the bar before risking real money but does not guarantee live profitability — paper trading does not reproduce real-world slippage on stop-outs, exchange outages, flash crashes, or front-running by faster participants. Start with money you can afford to lose. Never disable the circuit breakers. Never grant the API key withdrawal permissions.
+
+## License
+
+[MIT](LICENSE)
